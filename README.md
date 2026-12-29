@@ -27,18 +27,50 @@ Three jobs per run (single *steps* inside a job cannot be re-run — jobs are th
 
 1. **`select`** — expands the `arch` input, including `all`, into the build matrix.
 2. **`build (<arch>)`** — one job per arch with `fail-fast: false`, so one
-   failing arch never cancels the other: fresh SDK bootstrap → feed-pairing
-   guard → dir-level compile of the FT pair (`wpad-openssl` +
-   `hostapd-common`, matched `PKG_RELEASE` = upstream + 1, variant trim;
-   FT patch at quilt slot **9999** — re-slot if main ever grows past 9999)
-   → sign + index on the same run's SDK volume (`sign-feed.sh`) → uploads
-   the `feed-<arch>` artifact. aarch64 runs also stage the JIDU6811
-   `ath11k` patches 957-959 + modded BDFs (see `jidu/`).
+   failing arch never cancels the other: **SDK volume cache** (see below,
+   a hit makes the run warm) → feed-pairing guard → dir-level compile of
+   the FT pair (`wpad-openssl` + `hostapd-common`, matched `PKG_RELEASE` =
+   upstream + 1, variant trim; FT patch at quilt slot **9999** — re-slot if
+   main ever grows past 9999) → sign + index on the same run's SDK volume
+   (`sign-feed.sh`) → uploads the `feed-<arch>` artifact → saves the volume
+   cache. aarch64 runs also stage the JIDU6811 `ath11k` patches 957-959 +
+   modded BDFs (see `jidu/`).
 3. **`publish`** — docker-free by design: merges every `feed-*` artifact that
    landed into `dist/`, commits **all arch dirs in one unit swap** to the
    `gh-pages` branch (other arch dirs preserved), verifies each arch live.
    Runs even on *partial* build failure and publishes the arches that did
    build (per-arch feed dirs are independent consumers).
+
+## Runner caches (SDK volume → warm builds)
+
+What is cached: the **SDK docker volume** per arch (`sdk-volume-cache.sh`) —
+the SDK tree + feeds + `build_dir` stamps. On a hit, the next run is *warm*:
+feeds are incremental and only hostapd cleans + recompiles; the one-time
+mac80211 backport sweep and openssl builds (measured: ~14.5 of the 18-minute
+compile leg) are stamp-retained in the volume. That is also the answer to
+"can builds be cached" — the build state lives in the volume, so the volume
+cache IS the build cache (apk artifacts themselves are per-run, via the
+`feed-<arch>` artifacts).
+
+Cache key = `arch + docker image id + upstream snapshot version_code`, and
+both stamps are re-validated after unpack — fail-closed (a corrupted archive
+wipes into a cold bootstrap, never a stale build). There is deliberately **no
+prefix/age fallback**: an older image or snapshot is the SDK-staleness class
+(2026-12-11 lesson). The openwrt/sdk docker image itself and the IB tarball
+are NOT cached here (pull ≈ 26 s, cheaper than any save/load dance; the
+ImageBuilder is CT-106/ASU territory and already has its own cache).
+
+Honest hit window: `version_code` bumps with essentially any openwrt main
+commit (≈ daily), so this caches **within-day iteration** — FT patch
+sessions, re-run ladders, aarch64 bring-up — not multi-day cadence. A miss
+pays the normal cold bootstrap *plus* the pack (~1-2 min); a hit saves
+~10+ min. The private signing key is never stored in the cache (stripped at
+save, re-seeded at restore). Watch the 10 GB repo cache limit once aarch64
+runs join (its volume is much larger); LRU eviction absorbs it.
+
+Bust a bad cache: `gh workflow run build-feed.yml -R cooldroid/openwrt-feed
+-f arch=mipsel_24kc -f fresh=true` (deletes the key, cold-bootstraps,
+re-saves).
 
 **Failure recipe** (this is why the split exists):
 
@@ -62,6 +94,7 @@ gh run rerun --job <job-id>             # a single job
 gh workflow run build-feed.yml -R cooldroid/openwrt-feed -f arch=mipsel_24kc
 gh workflow run build-feed.yml -R cooldroid/openwrt-feed -f arch=aarch64_cortex-a53
 gh workflow run build-feed.yml -R cooldroid/openwrt-feed -f arch=all   # both, in parallel
+gh workflow run build-feed.yml -R cooldroid/openwrt-feed -f arch=mipsel_24kc -f fresh=true  # bust the volume cache
 gh run watch -R cooldroid/openwrt-feed   # or watch from the Actions tab
 ```
 

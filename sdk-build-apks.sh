@@ -154,57 +154,10 @@ PATCH_FILE=$BUILD_DIR/9999-ft-defer-PTK-installation-for-unassociated-AP-clients
 [ -f "$PATCH_FILE" ] || { echo "ERROR: $PATCH_FILE missing — fetch it from the PR (see comment above)"; exit 1; }
 head -1 "$PATCH_FILE" | grep -q "^From " || { echo "ERROR: $PATCH_FILE looks malformed (no From header)"; exit 1; }
 
-# ---- Step 0: SDK volume bootstrap (2026-12-11; CI-positioned 2026-12-29) -------
-# Runs BEFORE Step 0.6 here because CI has no pre-existing volumes: aarch64
-# anchor dumps need this bootstrapped volume for the adbdump host binary.
-# The openwrt/sdk docker IMAGE is only a BOOTSTRAPPER: the actual SDK lives in
-# the per-arch SDK volume (openwrt-mt7621-sdk / openwrt-ipq95xx-sdk; the image
-# downloads the CURRENT snapshot SDK from downloads.openwrt.org into the
-# volume). A stale volume breaks hostapd builds: the overlaid live-main hostapd
-# quilt patches can reference nl80211 UAPI enums that an older volume mac80211
-# staging header does not export yet (2026-12-11: hostapd r4 patches use
-# NL80211_CMD_BROADCAST_TWT_CREATED etc. — driver_nl80211_event.c failed on the
-# 3-week-old volume; the toolchain has also moved gcc-14.4.0 -> gcc-15.3.0).
-# Same lesson class as the wifi-scripts companion: overlaying live main
-# REQUIRES the build env to keep up. On CI the volume NEVER exists at start,
-# so this refresh is unconditional there; on the Mac the digest-stamp check
-# below avoids re-bootstrapping when the image is unchanged.
-echo "=== pulling latest SDK image: $SDK_IMAGE ==="
-docker pull -q $SDK_IMAGE || echo "WARNING: docker pull failed — using local image"
-SDK_IMAGE_ID=$(docker image inspect -f '{{.Id}}' $SDK_IMAGE 2>/dev/null || echo "")
-SDK_INITED=$(docker run --rm -v $SDK_VOLUME:/sdk:ro alpine sh -c 'test -f /sdk/rules.mk && echo yes || echo no' 2>/dev/null)
-SDK_VOL_IMAGE_ID=$(docker run --rm -v $SDK_VOLUME:/sdk:ro alpine cat /sdk/.build_image_id 2>/dev/null || echo "")
-echo "SDK volume prepared: ${SDK_INITED:-no} | image: $( [ -n "$SDK_IMAGE_ID" ] && [ "$SDK_VOL_IMAGE_ID" = "$SDK_IMAGE_ID" ] && echo "unchanged" || echo "CHANGED — will refresh")"
-if [ "$SDK_INITED" != "yes" ] || { [ -n "$SDK_IMAGE_ID" ] && [ "$SDK_VOL_IMAGE_ID" != "$SDK_IMAGE_ID" ]; }; then
-  echo "=== REFRESHING SDK volume (wipe + bootstrap current snapshot SDK) ==="
-  docker volume rm -f $SDK_VOLUME >/dev/null 2>&1 || true
-  docker volume create $SDK_VOLUME >/dev/null
-  # seed bootstrapper bits (keys + setup.sh) into the volume, owned by uid
-  # 1000 = buildbot (the image entrypoint gosu-drops to buildbot, so volume
-  # files must be buildbot-writable). --entrypoint bash bypasses the gosu so
-  # the seeding copy can run as root.
-  # KEY UNIFICATION (2026-12-25, CI 2026-12-29): every per-volume SDK bootstrap
-  # generates its OWN signing keypair (proven live: the fresh ipq95xx volume
-  # built aarch64 apks that failed the mkndx verify with UNTRUSTED — the same
-  # trap waits on any volume refresh or fresh CI volume). EVERY volume — any
-  # arch, at seed time — is overwritten with the CANONICAL pair (public half
-  # committed at keys/ft-fix-public.pem; private half from
-  # FT_FIX_PRIVATE_KEY_FILE = Actions secret or local keyring), so one
-  # deployed trust root (ft-fix.pem) covers every arch forever.
-  docker run --rm --user root --entrypoint bash -v $SDK_VOLUME:/vol -v $BUILD_DIR:/cust:ro \
-    -v "$FT_FIX_PRIVATE_KEY_FILE":/priv.pem:ro \
-    -e SDK_IMAGE_ID="$SDK_IMAGE_ID" $SDK_IMAGE \
-    -c 'cp -a /builder/. /vol/ && printf "%s" "$SDK_IMAGE_ID" > /vol/.build_image_id; cp /priv.pem /vol/private-key.pem; cp -a /cust/keys/ft-fix-public.pem /vol/public-key.pem; chown -R 1000:1000 /vol'
-  # bootstrap: download + verify + unpack the current snapshot SDK (runs via
-  # the image entrypoint as buildbot)
-  docker run --rm -e TARGET=$SDK_TARGET -e VERSION_PATH=snapshots \
-    -e DOWNLOAD_FILE='openwrt-sdk-.*x86_64\.tar\.zst' \
-    -v $SDK_VOLUME:/builder $SDK_IMAGE \
-    bash -ec 'cd /builder; bash setup.sh >/tmp/su.log 2>&1 || { echo "SDK BOOTSTRAP FAILED"; tail -20 /tmp/su.log; exit 1; }; tail -3 /tmp/su.log'
-  echo "=== SDK volume refreshed (current snapshot SDK in place) ==="
-fi
-
 # ---- Step 0.5: feed-model rationale + host-side main tarball + feed guard ----
+# RUNS FIRST — before the Step-0 SDK bootstrap (moved up 2026-12-29): this
+# block is docker-less and cheap, so the known pairing-drift failure mode
+# aborts in seconds instead of after the multi-minute bootstrap + compile.
 # (2026-12-25; revised same day wpad-only → matched pair) We build and
 # publish wpad-openssl + hostapd-common as a MATCHED PAIR at one PKG_RELEASE:
 #   - the FT fix (PR #26652) lives entirely in the wpad-openssl binaries
@@ -241,6 +194,93 @@ curl -fsSL https://codeload.github.com/openwrt/openwrt/tar.gz/refs/heads/main -o
 chmod 644 "$MAIN_TGZ_HOST"
 python3 "$BUILD_DIR/scripts/feed-pairing-guard.py" "$MAIN_TGZ_HOST" \
   || { echo "ERROR: feed-pairing guard FAILED — see above"; exit 1; }
+
+
+# ---- Step 0: SDK volume bootstrap (2026-12-11; CI-positioned 2026-12-29) -------
+# Runs BEFORE Step 0.6 here because CI has no pre-existing volumes: aarch64
+# anchor dumps need this bootstrapped volume for the adbdump host binary.
+# The openwrt/sdk docker IMAGE is only a BOOTSTRAPPER: the actual SDK lives in
+# the per-arch SDK volume (openwrt-mt7621-sdk / openwrt-ipq95xx-sdk; the image
+# downloads the CURRENT snapshot SDK from downloads.openwrt.org into the
+# volume). A stale volume breaks hostapd builds: the overlaid live-main hostapd
+# quilt patches can reference nl80211 UAPI enums that an older volume mac80211
+# staging header does not export yet (2026-12-11: hostapd r4 patches use
+# NL80211_CMD_BROADCAST_TWT_CREATED etc. — driver_nl80211_event.c failed on the
+# 3-week-old volume; the toolchain has also moved gcc-14.4.0 -> gcc-15.3.0).
+# Same lesson class as the wifi-scripts companion: overlaying live main
+# REQUIRES the build env to keep up. On CI the volume starts EMPTY unless the
+# workflow restored the Actions-cache volume (sdk-volume-cache.sh) — the
+# decision logic below never keeps a volume whose image + snapshot stamps do
+# not match the current ones (fail closed: cache miss = cold bootstrap).
+echo "=== pulling latest SDK image: $SDK_IMAGE ==="
+docker pull -q $SDK_IMAGE || echo "WARNING: docker pull failed — using local image"
+SDK_IMAGE_ID=$(docker image inspect -f '{{.Id}}' $SDK_IMAGE 2>/dev/null || echo "")
+SDK_INITED=$(docker run --rm -v $SDK_VOLUME:/sdk:ro alpine sh -c 'test -f /sdk/rules.mk && echo yes || echo no' 2>/dev/null)
+SDK_VOL_IMAGE_ID=$(docker run --rm -v $SDK_VOLUME:/sdk:ro alpine cat /sdk/.build_image_id 2>/dev/null || echo "")
+SDK_VOL_SNAP=$(docker run --rm -v $SDK_VOLUME:/sdk:ro alpine cat /sdk/.sdk_snapshot 2>/dev/null || echo "")
+# Log clarity (2026-12-29): the "image:" comparison below is the docker IMAGE
+# id (the thin BOOTSTRAPPER — see the removed-tarball note further down)
+# against the .build_image_id stamp the bootstrap wrote into the VOLUME; the
+# built SDK tree lives in the VOLUME, not the image. On CI runners the volume
+# never persists between jobs, so the decision there is normally "bootstrap
+# (fresh machine)" — unless the workflow restored the volume from the Actions
+# cache (sdk-volume-cache.sh), keyed on image id + upstream snapshot
+# version_code. When the workflow sets SDK_CURRENT_SNAPSHOT, the restored
+# volume's .sdk_snapshot MUST match it too — the same staleness guarantee,
+# applied to the cache instead of a resident volume.
+if [ "$SDK_INITED" != "yes" ]; then
+  echo "SDK volume not present on this machine — will bootstrap (normal on CI runners: volumes never persist between jobs)"
+  VOL_ACTION=bootstrap
+elif [ -n "$SDK_IMAGE_ID" ] && [ "$SDK_VOL_IMAGE_ID" != "$SDK_IMAGE_ID" ]; then
+  echo "SDK image changed since the volume was bootstrapped — will refresh (stale-volume guard, 2026-12-11)"
+  VOL_ACTION=refresh
+elif [ -n "${SDK_CURRENT_SNAPSHOT:-}" ] && [ "$SDK_VOL_SNAP" != "$SDK_CURRENT_SNAPSHOT" ]; then
+  echo "volume snapshot stamp ($SDK_VOL_SNAP) != current upstream snapshot ($SDK_CURRENT_SNAPSHOT) — will refresh"
+  VOL_ACTION=refresh
+else
+  echo "SDK volume current — keeping (image + snapshot stamps match)"
+  VOL_ACTION=keep
+fi
+if [ "$VOL_ACTION" != "keep" ]; then
+  echo "=== REFRESHING SDK volume (wipe + bootstrap current snapshot SDK) ==="
+  docker volume rm -f $SDK_VOLUME >/dev/null 2>&1 || true
+  docker volume create $SDK_VOLUME >/dev/null
+  # seed bootstrapper bits (keys + setup.sh) into the volume, owned by uid
+  # 1000 = buildbot (the image entrypoint gosu-drops to buildbot, so volume
+  # files must be buildbot-writable). --entrypoint bash bypasses the gosu so
+  # the seeding copy can run as root.
+  # KEY UNIFICATION (2026-12-25, CI 2026-12-29): every per-volume SDK bootstrap
+  # generates its OWN signing keypair (proven live: the fresh ipq95xx volume
+  # built aarch64 apks that failed the mkndx verify with UNTRUSTED — the same
+  # trap waits on any volume refresh or fresh CI volume). EVERY volume — any
+  # arch, at seed time — is overwritten with the CANONICAL pair (public half
+  # committed at keys/ft-fix-public.pem; private half from
+  # FT_FIX_PRIVATE_KEY_FILE = Actions secret or local keyring), so one
+  # deployed trust root (ft-fix.pem) covers every arch forever.
+  docker run --rm --user root --entrypoint bash -v $SDK_VOLUME:/vol -v $BUILD_DIR:/cust:ro \
+    -v "$FT_FIX_PRIVATE_KEY_FILE":/priv.pem:ro \
+    -e SDK_IMAGE_ID="$SDK_IMAGE_ID" $SDK_IMAGE \
+    -c 'cp -a /builder/. /vol/ && printf "%s" "$SDK_IMAGE_ID" > /vol/.build_image_id; cp /priv.pem /vol/private-key.pem; cp -a /cust/keys/ft-fix-public.pem /vol/public-key.pem; chown -R 1000:1000 /vol'
+  # bootstrap: download + verify + unpack the current snapshot SDK (runs via
+  # the image entrypoint as buildbot)
+  docker run --rm -e TARGET=$SDK_TARGET -e VERSION_PATH=snapshots \
+    -e DOWNLOAD_FILE='openwrt-sdk-.*x86_64\.tar\.zst' \
+    -v $SDK_VOLUME:/builder $SDK_IMAGE \
+    bash -ec 'cd /builder; bash setup.sh >/tmp/su.log 2>&1 || { echo "SDK BOOTSTRAP FAILED"; tail -20 /tmp/su.log; exit 1; }; tail -3 /tmp/su.log'
+  echo "  (any \"removed 'sha256sums…'\" lines above are setup.sh deleting the downloaded"
+  echo "   SDK tarball + its checksum files after verify+unpack — expected post-unpack"
+  echo "   cleanup, NOT data loss)"
+  # snapshot stamp (Actions-cache id, 2026-12-29): the workflow keys the SDK
+  # volume cache on image-id + upstream snapshot version_code and validates
+  # restored volumes against BOTH stamps; this stamp is written here so a
+  # bootstrapped volume can be cached and later verified. CI only — unset on
+  # local Mac runs (image-digest logic alone applies there, as before).
+  if [ -n "${SDK_CURRENT_SNAPSHOT:-}" ]; then
+    docker run --rm -e SNAP="$SDK_CURRENT_SNAPSHOT" -v $SDK_VOLUME:/b alpine \
+      sh -c 'printf "%s" "$SNAP" > /b/.sdk_snapshot'
+  fi
+  echo "=== SDK volume refreshed (current snapshot SDK in place) ==="
+fi
 
 # ---- Step 0.6 (aarch64 only, 2026-12-28): JIDU inputs + upstream anchors ------
 # For the JIDU aarch64 run: verify the overlay inputs exist, then anchor the

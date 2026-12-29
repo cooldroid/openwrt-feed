@@ -9,26 +9,31 @@ name: build-feed
 #   https://cooldroid.github.io/openwrt-feed/<arch>/packages.adb
 # Signing: canonical ft-fix keypair — public half committed at
 # keys/ft-fix-public.pem, private half from the FT_FIX_PRIVATE_KEY secret
-# (NEVER commit it; this repo is public). Router trust (/etc/apk/keys/ft-fix.pem)
-# is unchanged by the CI move.
+# (NEVER commit it; this repo is public; it is also NEVER cached — the SDK
+# volume cache strips it at save and re-seeds at restore).
 #
 # Structure (split 2026-12-29 for per-arch re-runs, ready for JIDU6811
 # aarch64 use once the customs merge upstream):
-#   select    — expands the arch input ("all" → every supported arch) into
-#               the build matrix.
+#   select    — expands the arch input (incl. "all") into the build matrix.
 #   build (<arch>) — one job per arch, fail-fast: false (a failing arch never
-#               cancels the other). bootstrap → guard → compile (sdk-build-
-#               apks.sh) → sign+index on THIS run's SDK volume (sign-feed.sh)
-#               → upload the feed-<arch> artifact.
+#               cancels the other). SDK volume cache (key = arch + docker
+#               image id + upstream snapshot version_code — sdk-volume-cache.
+#               sh): a hit makes the run WARM (only hostapd cleans +
+#               recompiles; the mac80211 backport sweep + openssl stamps stay
+#               in the volume). Then guard -> compile (sdk-build-apks.sh) ->
+#               sign+index (sign-feed.sh) -> feed-<arch> artifact ->
+#               cache save. `fresh: true` busts the cache (deletes the old
+#               key first, cold bootstrap, re-saves).
 #   publish   — docker-free: merges every feed-* artifact that landed into
 #               dist/, commits all arch dirs to gh-pages in ONE unit swap,
 #               verifies each arch live. Runs even on PARTIAL build failure
-#               and publishes the arches that did build (per-arch feed dirs
-#               are independent); re-running a failed build leg via
-#               "Re-run failed jobs" automatically re-runs this dependent
-#               publish job too (GitHub re-runs dependent jobs; successful
-#               build legs keep their artifacts). A publish-side failure
-#               re-runs ONLY this job (~2 min, no rebuild).
+#               and publishes the arches that did build; re-running a failed
+#               build leg via "Re-run failed jobs" automatically re-runs this
+#               dependent publish job too. A publish-side failure re-runs
+#               ONLY this job (~2 min, no rebuild).
+# Cache policy in one line: NO prefix/age fallback keys — anything older than
+# the current image + snapshot is the SDK-staleness class (2026-12-11
+# lesson); a miss is the normal cold bootstrap.
 # Re-run:
 #   gh run rerun <run-id> --failed        # failed build legs + publish
 #   gh run rerun --job <job-id>           # a single job
@@ -45,9 +50,14 @@ on:
           - mipsel_24kc
           - aarch64_cortex-a53
           - all
+      fresh:
+        description: "Bust the SDK volume cache for this arch (cold bootstrap; use after a stale-warm build failure)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write # publish job pushes to the gh-pages branch
+  actions: write  # SDK volume cache save + `gh cache delete` on fresh runs
 
 concurrency:
   group: feed-build
@@ -97,15 +107,62 @@ jobs:
           [ "$(tail -c1 "$RUNNER_TEMP/ft-fix-private.pem")" = "" ] || printf '\n' >> "$RUNNER_TEMP/ft-fix-private.pem"
           chmod 600 "$RUNNER_TEMP/ft-fix-private.pem"
 
+      - name: compute the SDK volume cache key (current image + snapshot)
+        id: sdkkey
+        run: |
+          OUT=$(./sdk-volume-cache.sh key)
+          echo "$OUT"
+          IMGID=$(printf '%s\n' "$OUT" | sed -n 's/^image-id: //p')
+          VCODE=$(printf '%s\n' "$OUT" | sed -n 's/^snapshot: //p')
+          KEY=$(printf '%s\n' "$OUT" | sed -n 's/^key: //p')
+          [ -n "$IMGID" ] && [ -n "$VCODE" ] && [ -n "$KEY" ] || { echo "ERROR: cache key parse failed"; exit 1; }
+          {
+            echo "imgid=$IMGID"
+            echo "vcode=$VCODE"
+            echo "key=$KEY"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: bust the SDK volume cache (fresh run)
+        if: ${{ inputs.fresh == true }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh cache delete "${{ steps.sdkkey.outputs.key }}" -R "$GITHUB_REPOSITORY" || echo "  (nothing to delete)"
+
+      - name: restore the SDK volume cache
+        id: volcache
+        if: ${{ inputs.fresh != true }}
+        uses: actions/cache/restore@v4
+        with:
+          path: cache/sdkvol.tgz
+          key: ${{ steps.sdkkey.outputs.key }}
+          # NO restore-keys prefix/age fallback on purpose: any older image
+          # or snapshot = the SDK-staleness class (2026-12-11). A miss is
+          # the normal cold bootstrap — that miss IS the guarantee.
+
+      - name: materialize + validate the cached SDK volume
+        id: volmat
+        if: ${{ steps.volcache.outputs.cache-hit == 'true' }}
+        env:
+          FT_FIX_PRIVATE_KEY_FILE: ${{ runner.temp }}/ft-fix-private.pem
+          SDK_CACHE_ARCHIVE: cache/sdkvol.tgz
+          SDK_EXPECT_IMAGE_ID: ${{ steps.sdkkey.outputs.imgid }}
+          SDK_EXPECT_SNAPSHOT: ${{ steps.sdkkey.outputs.vcode }}
+        run: ./sdk-volume-cache.sh restore
+
       - name: disk headroom (informational)
         run: df -h /
 
-      - name: build the FT apks (fresh SDK bootstrap + dir-level compile)
+      - name: build the FT apks (volume bootstrap unless cached + dir-level compile)
         env:
           FT_FIX_PRIVATE_KEY_FILE: ${{ runner.temp }}/ft-fix-private.pem
           # authenticates the feed-pairing guard's api.github.com call —
           # runner-IP anonymous quota is exhausted by shared/NATed traffic
           GITHUB_TOKEN: ${{ github.token }}
+          # SDK_CURRENT_SNAPSHOT: on a cache hit the build script's Step-0
+          # keep-decision requires the restored volume's .sdk_snapshot stamp
+          # to equal this (fail-closed on top of restore-time validation);
+          # on a miss the bootstrap stamps it into the volume.
+          SDK_CURRENT_SNAPSHOT: ${{ steps.sdkkey.outputs.vcode }}
         run: ./sdk-build-apks.sh
 
       - name: sign + index the feed (this run's SDK volume)
@@ -121,6 +178,25 @@ jobs:
           path: stage/
           retention-days: 7
           if-no-files-found: error
+
+      - name: pack the SDK volume for the cache (warm-build id)
+        if: ${{ success() && steps.volmat.outputs.restored != 'true' }}
+        env:
+          SDK_CACHE_ARCHIVE: cache/sdkvol.tgz
+        run: ./sdk-volume-cache.sh save
+
+      - name: save the SDK volume cache
+        if: ${{ success() && steps.volmat.outputs.restored != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: cache/sdkvol.tgz
+          key: ${{ steps.sdkkey.outputs.key }}
+          # A cache-hit run does NOT re-save: the key is immutable, so the
+          # volume's growth since restore (new FT patch content, rebuilt
+          # hostapd) is not persisted until the next image/snapshot move
+          # changes the key. Accepted trade: the next within-day run restores
+          # the older but still-warm base (the mac80211 sweep + openssl
+          # stamps predate that hostapd rebuild anyway).
 
   publish:
     needs: build
