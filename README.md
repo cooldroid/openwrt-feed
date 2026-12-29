@@ -52,13 +52,21 @@ compile leg) are stamp-retained in the volume. That is also the answer to
 cache IS the build cache (apk artifacts themselves are per-run, via the
 `feed-<arch>` artifacts).
 
-Cache key = `arch + docker image id + upstream snapshot version_code`, and
-both stamps are re-validated after unpack — fail-closed (a corrupted archive
-wipes into a cold bootstrap, never a stale build). There is deliberately **no
-prefix/age fallback**: an older image or snapshot is the SDK-staleness class
-(2026-12-11 lesson). The openwrt/sdk docker image itself and the IB tarball
-are NOT cached here (pull ≈ 26 s, cheaper than any save/load dance; the
-ImageBuilder is CT-106/ASU territory and already has its own cache).
+Cache key = `arch + upstream snapshot version_code` — the one stamp that
+pins what is *in* the volume — re-validated after unpack, fail-closed (a
+corrupted archive wipes into a cold bootstrap, never a stale build). There is
+deliberately **no prefix/age fallback**: an older snapshot is the
+SDK-staleness class (2026-12-11 lesson). The docker **image id is
+deliberately not in the key**: image ids move independently of
+`version_code` and Actions caches are immutable, so with the image id in the
+key an image rebuild mid-snapshot would orphan the entry (restore →
+validation fail → wipe → cold bootstrap → save skipped, every run until
+`version_code` moves). Instead the build script treats the snapshot stamp as
+authoritative on CI — an image-id change with the same snapshot is a logged
+note, not a refresh (the Mac's resident-volume flow keeps its image-id
+guard). The openwrt/sdk docker image itself and the IB tarball are NOT cached
+here (pull ≈ 26 s, cheaper than any save/load dance; the ImageBuilder is
+CT-106/ASU territory and already has its own cache).
 
 Honest hit window: `version_code` bumps with essentially any openwrt main
 commit (≈ daily), so this caches **within-day iteration** — FT patch

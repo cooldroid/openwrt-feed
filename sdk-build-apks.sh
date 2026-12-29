@@ -218,27 +218,38 @@ SDK_IMAGE_ID=$(docker image inspect -f '{{.Id}}' $SDK_IMAGE 2>/dev/null || echo 
 SDK_INITED=$(docker run --rm -v $SDK_VOLUME:/sdk:ro alpine sh -c 'test -f /sdk/rules.mk && echo yes || echo no' 2>/dev/null)
 SDK_VOL_IMAGE_ID=$(docker run --rm -v $SDK_VOLUME:/sdk:ro alpine cat /sdk/.build_image_id 2>/dev/null || echo "")
 SDK_VOL_SNAP=$(docker run --rm -v $SDK_VOLUME:/sdk:ro alpine cat /sdk/.sdk_snapshot 2>/dev/null || echo "")
-# Log clarity (2026-12-29): the "image:" comparison below is the docker IMAGE
-# id (the thin BOOTSTRAPPER — see the removed-tarball note further down)
-# against the .build_image_id stamp the bootstrap wrote into the VOLUME; the
-# built SDK tree lives in the VOLUME, not the image. On CI runners the volume
-# never persists between jobs, so the decision there is normally "bootstrap
-# (fresh machine)" — unless the workflow restored the volume from the Actions
-# cache (sdk-volume-cache.sh), keyed on image id + upstream snapshot
-# version_code. When the workflow sets SDK_CURRENT_SNAPSHOT, the restored
-# volume's .sdk_snapshot MUST match it too — the same staleness guarantee,
-# applied to the cache instead of a resident volume.
+# Decision precedence (2026-12-29, same-day revision): the .sdk_snapshot
+# stamp is AUTHORITATIVE on CI (SDK_CURRENT_SNAPSHOT set) — it pins
+# everything that is IN the volume (SDK tree, headers, build stamps follow
+# the upstream snapshot); the docker IMAGE is only the bootstrapper/toolbox.
+# An image rebuild with the same version_code is a KEEP, not a refresh:
+# image ids move independently of version_code and Actions caches are
+# immutable (same key never overwritten), so rating the image check ahead of
+# the snapshot — or keying the cache on the image id — would leave an entry
+# that restores + wipes + re-bootstraps on EVERY run until version_code
+# moves. The Mac resident-volume flow (no SDK_CURRENT_SNAPSHOT) keeps the
+# image-id guard — there it stands in for "the downloadable SDK may have
+# moved" (the 2026-12-11 lesson, before the snapshot stamp existed).
 if [ "$SDK_INITED" != "yes" ]; then
   echo "SDK volume not present on this machine — will bootstrap (normal on CI runners: volumes never persist between jobs)"
   VOL_ACTION=bootstrap
+elif [ -n "${SDK_CURRENT_SNAPSHOT:-}" ]; then
+  # CI: snapshot stamp is the sole authority
+  if [ "$SDK_VOL_SNAP" != "$SDK_CURRENT_SNAPSHOT" ]; then
+    echo "volume snapshot stamp ($SDK_VOL_SNAP) != current upstream snapshot ($SDK_CURRENT_SNAPSHOT) — will refresh"
+    VOL_ACTION=refresh
+  else
+    echo "SDK volume current — keeping (snapshot stamp matches)"
+    if [ -n "$SDK_IMAGE_ID" ] && [ "$SDK_VOL_IMAGE_ID" != "$SDK_IMAGE_ID" ]; then
+      echo "  note: image id changed since bootstrap — informational only (image = bootstrapper/toolbox; volume contents are pinned by the snapshot stamp)"
+    fi
+    VOL_ACTION=keep
+  fi
 elif [ -n "$SDK_IMAGE_ID" ] && [ "$SDK_VOL_IMAGE_ID" != "$SDK_IMAGE_ID" ]; then
-  echo "SDK image changed since the volume was bootstrapped — will refresh (stale-volume guard, 2026-12-11)"
-  VOL_ACTION=refresh
-elif [ -n "${SDK_CURRENT_SNAPSHOT:-}" ] && [ "$SDK_VOL_SNAP" != "$SDK_CURRENT_SNAPSHOT" ]; then
-  echo "volume snapshot stamp ($SDK_VOL_SNAP) != current upstream snapshot ($SDK_CURRENT_SNAPSHOT) — will refresh"
+  echo "SDK image changed since the volume was bootstrapped — will refresh (Mac resident-volume guard, 2026-12-11)"
   VOL_ACTION=refresh
 else
-  echo "SDK volume current — keeping (image + snapshot stamps match)"
+  echo "SDK volume current — keeping"
   VOL_ACTION=keep
 fi
 if [ "$VOL_ACTION" != "keep" ]; then
@@ -271,10 +282,12 @@ if [ "$VOL_ACTION" != "keep" ]; then
   echo "   SDK tarball + its checksum files after verify+unpack — expected post-unpack"
   echo "   cleanup, NOT data loss)"
   # snapshot stamp (Actions-cache id, 2026-12-29): the workflow keys the SDK
-  # volume cache on image-id + upstream snapshot version_code and validates
-  # restored volumes against BOTH stamps; this stamp is written here so a
-  # bootstrapped volume can be cached and later verified. CI only — unset on
-  # local Mac runs (image-digest logic alone applies there, as before).
+  # volume cache on the upstream snapshot version_code (image id deliberately
+  # NOT in the key — it moves independently of version_code and Actions
+  # caches are immutable) and validates restored volumes against this stamp;
+  # it is written here so a bootstrapped volume can be cached and later
+  # verified. CI only — unset on local Mac runs (image-digest logic alone
+  # applies there, as before).
   if [ -n "${SDK_CURRENT_SNAPSHOT:-}" ]; then
     docker run --rm -e SNAP="$SDK_CURRENT_SNAPSHOT" -v $SDK_VOLUME:/b alpine \
       sh -c 'printf "%s" "$SNAP" > /b/.sdk_snapshot'

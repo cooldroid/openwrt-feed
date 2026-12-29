@@ -16,9 +16,9 @@ name: build-feed
 # aarch64 use once the customs merge upstream):
 #   select    — expands the arch input (incl. "all") into the build matrix.
 #   build (<arch>) — one job per arch, fail-fast: false (a failing arch never
-#               cancels the other). SDK volume cache (key = arch + docker
-#               image id + upstream snapshot version_code — sdk-volume-cache.
-#               sh): a hit makes the run WARM (only hostapd cleans +
+#               cancels the other). SDK volume cache (key = arch + upstream
+#               snapshot version_code — sdk-volume-cache.sh): a hit makes
+#               the run WARM (only hostapd cleans +
 #               recompiles; the mac80211 backport sweep + openssl stamps stay
 #               in the volume). Then guard -> compile (sdk-build-apks.sh) ->
 #               sign+index (sign-feed.sh) -> feed-<arch> artifact ->
@@ -31,9 +31,11 @@ name: build-feed
 #               build leg via "Re-run failed jobs" automatically re-runs this
 #               dependent publish job too. A publish-side failure re-runs
 #               ONLY this job (~2 min, no rebuild).
-# Cache policy in one line: NO prefix/age fallback keys — anything older than
-# the current image + snapshot is the SDK-staleness class (2026-12-11
-# lesson); a miss is the normal cold bootstrap.
+# Cache policy in one line: key = arch + upstream snapshot version_code, NO
+# prefix/age fallback keys — anything older than the current snapshot is the
+# SDK-staleness class (2026-12-11 lesson); a miss is the normal cold
+# bootstrap. The docker image id is deliberately NOT in the key: image ids
+# move independently of version_code and Actions caches are immutable.
 # Re-run:
 #   gh run rerun <run-id> --failed        # failed build legs + publish
 #   gh run rerun --job <job-id>           # a single job
@@ -107,17 +109,15 @@ jobs:
           [ "$(tail -c1 "$RUNNER_TEMP/ft-fix-private.pem")" = "" ] || printf '\n' >> "$RUNNER_TEMP/ft-fix-private.pem"
           chmod 600 "$RUNNER_TEMP/ft-fix-private.pem"
 
-      - name: compute the SDK volume cache key (current image + snapshot)
+      - name: compute the SDK volume cache key (current upstream snapshot)
         id: sdkkey
         run: |
           OUT=$(./sdk-volume-cache.sh key)
           echo "$OUT"
-          IMGID=$(printf '%s\n' "$OUT" | sed -n 's/^image-id: //p')
           VCODE=$(printf '%s\n' "$OUT" | sed -n 's/^snapshot: //p')
           KEY=$(printf '%s\n' "$OUT" | sed -n 's/^key: //p')
-          [ -n "$IMGID" ] && [ -n "$VCODE" ] && [ -n "$KEY" ] || { echo "ERROR: cache key parse failed"; exit 1; }
+          [ -n "$VCODE" ] && [ -n "$KEY" ] || { echo "ERROR: cache key parse failed"; exit 1; }
           {
-            echo "imgid=$IMGID"
             echo "vcode=$VCODE"
             echo "key=$KEY"
           } >> "$GITHUB_OUTPUT"
@@ -135,8 +135,8 @@ jobs:
         with:
           path: cache/sdkvol.tgz
           key: ${{ steps.sdkkey.outputs.key }}
-          # NO restore-keys prefix/age fallback on purpose: any older image
-          # or snapshot = the SDK-staleness class (2026-12-11). A miss is
+          # NO restore-keys prefix/age fallback on purpose: any older
+          # snapshot = the SDK-staleness class (2026-12-11). A miss is
           # the normal cold bootstrap — that miss IS the guarantee.
 
       - name: materialize + validate the cached SDK volume
@@ -145,7 +145,8 @@ jobs:
         env:
           FT_FIX_PRIVATE_KEY_FILE: ${{ runner.temp }}/ft-fix-private.pem
           SDK_CACHE_ARCHIVE: cache/sdkvol.tgz
-          SDK_EXPECT_IMAGE_ID: ${{ steps.sdkkey.outputs.imgid }}
+          # snapshot stamp only — the image id is deliberately not validated
+          # (may legitimately differ: bootstrapper image rebuilt mid-snapshot)
           SDK_EXPECT_SNAPSHOT: ${{ steps.sdkkey.outputs.vcode }}
         run: ./sdk-volume-cache.sh restore
 

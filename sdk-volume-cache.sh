@@ -12,12 +12,17 @@
 # 3-run failure ladders, FT patch sessions, aarch64 bring-up).
 #
 # CACHE POLICY (fail closed — the 2026-12-11 staleness lesson):
-#   key = arch + docker image id + upstream snapshot version_code, and BOTH
-#   stamps are re-validated after unpack. A corrupted or mislabeled tgz wipes
-#   into a cold bootstrap, never into a stale build. There is deliberately NO
-#   restore-keys prefix/age fallback: anything older than the current image +
-#   snapshot is the SDK-staleness class (old mac80211 staging headers vs
-#   live-main hostapd quilt patches). A miss costs the normal cold bootstrap.
+#   key = arch + upstream snapshot version_code (image id deliberately NOT
+#   in the key: image ids move independently of version_code and Actions
+#   caches are immutable — an image bump inside a key would leave an entry
+#   that restores + wipes + cold-bootstraps every run until version_code
+#   moves). The snapshot stamp pins everything IN the volume (SDK tree,
+#   headers, build stamps) and is re-validated after unpack. A corrupted or
+#   mislabeled tgz wipes into a cold bootstrap, never into a stale build.
+#   There is deliberately NO restore-keys prefix/age fallback: anything
+#   older than the current snapshot is the SDK-staleness class (old mac80211
+#   staging headers vs live-main hostapd quilt patches). A miss costs the
+#   normal cold bootstrap.
 #   Honest hit window: openwrt main commits bump version_code roughly daily,
 #   so this caches within-day iteration, not multi-day cadence. Bust a bad
 #   cache with the workflow's `fresh: true` input (deletes the key, cold
@@ -32,7 +37,6 @@
 #   ARCH                     mipsel_24kc | aarch64_cortex-a53
 #   SDK_CACHE_ARCHIVE        workspace path of the tgz (default cache/sdkvol.tgz)
 #   FT_FIX_PRIVATE_KEY_FILE  private key (restore re-seeding; CI: the staged secret)
-#   SDK_EXPECT_IMAGE_ID      expected docker image id (restore validation)
 #   SDK_EXPECT_SNAPSHOT      expected upstream version_code (restore validation)
 #   GITHUB_OUTPUT            if set (Actions), mode restore writes restored=true/false
 #
@@ -76,9 +80,11 @@ if [ "$mode" = key ]; then
   VCODE=$(curl -fsSL "https://downloads.openwrt.org/snapshots/targets/$SDK_TARGET/profiles.json" \
     | python3 -c 'import json,sys; print(json.load(sys.stdin)["version_code"])') \
     || { echo "ERROR: could not fetch/parse profiles.json for $SDK_TARGET"; exit 1; }
+  # image id is echoed for the log only — deliberately NOT in the key (see
+  # the cache-policy block above)
   echo "image-id: $IMGID"
   echo "snapshot: $VCODE"
-  echo "key: sdkvol-$ARCH-${IMGID#sha256:}-$VCODE"
+  echo "key: sdkvol-$ARCH-$VCODE"
   exit 0
 fi
 
@@ -109,7 +115,7 @@ if [ "$mode" = save ]; then
     { echo "ERROR: volume pack failed"; exit 1; }
   fi
   echo "packed: $(ls -la "$SDK_CACHE_ARCHIVE")"
-  echo "(next run with the same image + snapshot restores this and goes warm)"
+  echo "(next run on the same upstream snapshot restores this and goes warm)"
   exit 0
 fi
 
@@ -126,17 +132,15 @@ docker volume create $SDK_VOLUME >/dev/null
 docker run --rm -v $SDK_VOLUME:/sdk -v "$OUTDIR":/src:ro -e IN="$OUTNAME" alpine \
   sh -c 'tar -xzf "/src/$IN" -C /sdk' || restored=false
 
-# validation (fail closed): bootstrapped SDK + BOTH stamps — a corrupted or
-# mislabeled archive wipes into an empty volume (cold bootstrap), never a
-# stale build. Note the tgz ALSO cannot contain the private key (stripped at
-# save); seeding below restores it explicitly.
+# validation (fail closed): bootstrapped SDK + snapshot stamp. The image id
+# is deliberately NOT validated against the live image: the volume may well
+# have been bootstrapped by a slightly older bootstrapper image (rebuilt
+# mid-snapshot), which is fine — the snapshot stamp pins the volume's
+# contents. A corrupted or mislabeled archive wipes into an empty volume
+# (cold bootstrap), never a stale build. Note the tgz ALSO cannot contain
+# the private key (stripped at save); seeding below restores it explicitly.
 if [ "$restored" = true ]; then
   docker run --rm -v $SDK_VOLUME:/sdk:ro alpine test -f /sdk/rules.mk 2>/dev/null || restored=false
-fi
-if [ "$restored" = true ] && [ -n "${SDK_EXPECT_IMAGE_ID:-}" ]; then
-  GOT=$(docker run --rm -v $SDK_VOLUME:/sdk:ro alpine cat /sdk/.build_image_id 2>/dev/null || echo "")
-  [ "$GOT" = "$SDK_EXPECT_IMAGE_ID" ] \
-    || { echo "cache image stamp mismatch: archive has '$GOT', expected '$SDK_EXPECT_IMAGE_ID'"; restored=false; }
 fi
 if [ "$restored" = true ] && [ -n "${SDK_EXPECT_SNAPSHOT:-}" ]; then
   GOT=$(docker run --rm -v $SDK_VOLUME:/sdk:ro alpine cat /sdk/.sdk_snapshot 2>/dev/null || echo "")
@@ -166,5 +170,5 @@ docker run --rm --user root --entrypoint bash \
   -c 'cp /priv.pem /vol/private-key.pem; cp -a /cust/keys/ft-fix-public.pem /vol/public-key.pem; chown 1000:1000 /vol/private-key.pem /vol/public-key.pem' \
   || { echo "ERROR: key re-seed of restored volume failed"; exit 1; }
 
-echo "SDK volume restored (cache HIT: image + snapshot stamps validated, keys re-seeded)"
+echo "SDK volume restored (cache HIT: snapshot stamp validated, keys re-seeded)"
 out "restored=true"
