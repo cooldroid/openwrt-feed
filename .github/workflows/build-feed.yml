@@ -1,0 +1,70 @@
+name: build-feed
+
+# Custom FT-fix apk feed (openwrt PR #26652) — CI replacement for the
+# Mac-Docker sdk-build-apks.sh + publish-ft-feed.sh pipeline (2026-12-29).
+# MANUAL DISPATCH ONLY (user decision): rebuild triggers stay human —
+# (1) upstream bumps the hostapd base version, (2) wifi-scripts reaches our
+# release, (3) PR #26652 is force-pushed or merged, (4) an ABI simulate-check
+# fails. Artifacts land on the gh-pages branch under <arch>/ and are served at
+#   https://cooldroid.github.io/openwrt-feed/<arch>/packages.adb
+# Signing: canonical ft-fix keypair — public half committed at
+# keys/ft-fix-public.pem, private half from the FT_FIX_PRIVATE_KEY secret
+# (NEVER commit it; this repo is public). Router trust (/etc/apk/keys/ft-fix.pem)
+# is unchanged by the CI move.
+
+on:
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: "Target arch"
+        type: choice
+        default: mipsel_24kc
+        options:
+          - mipsel_24kc
+          - aarch64_cortex-a53
+
+permissions:
+  contents: write # push to the gh-pages branch
+
+concurrency:
+  group: feed-build
+  cancel-in-progress: false # never kill an in-flight publish
+
+jobs:
+  build-publish:
+    # ONE job on ONE runner: publish-feed.sh signs on the volume that
+    # sdk-build-apks.sh bootstraps in this same run.
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      ARCH: ${{ inputs.arch || 'mipsel_24kc' }}
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      - name: stage the canonical signing key
+        env:
+          FT_FIX_PRIVATE_KEY: ${{ secrets.FT_FIX_PRIVATE_KEY }}
+        run: |
+          if [ -z "$FT_FIX_PRIVATE_KEY" ]; then
+            echo "ERROR: secret FT_FIX_PRIVATE_KEY is not set"
+            exit 1
+          fi
+          printf '%s' "$FT_FIX_PRIVATE_KEY" > "$RUNNER_TEMP/ft-fix-private.pem"
+          # byte-exact key: append the trailing newline only if missing
+          [ "$(tail -c1 "$RUNNER_TEMP/ft-fix-private.pem")" = "" ] || printf '\n' >> "$RUNNER_TEMP/ft-fix-private.pem"
+          chmod 600 "$RUNNER_TEMP/ft-fix-private.pem"
+
+      - name: disk headroom (informational)
+        run: df -h /
+
+      - name: build the FT apks (fresh SDK bootstrap + dir-level compile)
+        env:
+          FT_FIX_PRIVATE_KEY_FILE: ${{ runner.temp }}/ft-fix-private.pem
+        run: ./sdk-build-apks.sh
+
+      - name: sign + publish the feed to gh-pages
+        env:
+          GIT_AUTHOR_NAME: openwrt-feed-ci
+          GIT_AUTHOR_EMAIL: ci@users.noreply.github.com
+        run: ARCH="$ARCH" ./publish-feed.sh
