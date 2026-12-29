@@ -116,6 +116,11 @@ esac
 APKS_DIR=$BUILD_DIR/apks/$ARCH
 
 mkdir -p $APKS_DIR
+# CI (2026-12-29): the GitHub runner user is uid 1001 while the SDK container
+# builds as buildbot uid 1000 — bind mounts apply REAL Linux perms (the Mac
+# Docker Desktop VM relaxed them, so this never bit locally). The container
+# WRITES the collected apks into /out, so the dir must be buildbot-writable.
+chmod 777 $APKS_DIR 2>/dev/null || true
 
 # The standalone patch file must already exist in $BUILD_DIR (fetched from
 # the PR branch raw URL — do NOT extract it from pr-26652.diff with awk/sed;
@@ -230,6 +235,10 @@ MAIN_TGZ_HOST="$(mktemp "${TMPDIR:-/tmp}/ft-main.tgz.XXXXXX")"
 trap 'rm -f "$MAIN_TGZ_HOST"; rm -rf "${JIDU_DOCKER_TMP:-/nonexistent}"' EXIT
 curl -fsSL https://codeload.github.com/openwrt/openwrt/tar.gz/refs/heads/main -o "$MAIN_TGZ_HOST" \
   || { echo "ERROR: could not fetch openwrt main tarball"; exit 1; }
+# CI: mktemp creates 600 <runner-uid>; the build container reads /main.tgz as
+# buildbot (uid 1000) — real Linux perms apply on runner bind mounts (Mac VM
+# relaxed them invisibly for months).
+chmod 644 "$MAIN_TGZ_HOST"
 python3 "$BUILD_DIR/scripts/feed-pairing-guard.py" "$MAIN_TGZ_HOST" \
   || { echo "ERROR: feed-pairing guard FAILED — see above"; exit 1; }
 
@@ -265,6 +274,9 @@ patches-ath11k/959-wifi-ath11k-scale-dp-rings-on-low-memory-systems.patch"
   fi
 
   JIDU_DOCKER_TMP=$(mktemp -d "${TMPDIR:-/tmp}/ft-jidu.XXXXXX")
+  # CI: mktemp -d is 700 <runner-uid>; the adbdump container runs as buildbot
+  # (uid 1000) and must traverse + read /anchors (real perms on Linux mounts).
+  chmod 755 "$JIDU_DOCKER_TMP"
   echo "=== JIDU anchors: current upstream snapshot state ==="
   curl -fsSL "https://downloads.openwrt.org/snapshots/targets/qualcommbe/ipq95xx/profiles.json" \
     -o "$JIDU_DOCKER_TMP/profiles.json" || { echo "ERROR: could not fetch qualcommbe profiles.json"; exit 1; }

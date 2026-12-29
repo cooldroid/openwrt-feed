@@ -72,6 +72,11 @@ mkdir -p "$KEYS_DIR"
 STAGE="$(mktemp -d /tmp/ft-feed.XXXXXX)"
 trap 'rm -rf "$STAGE"' EXIT
 mkdir -p "$STAGE/$ARCH"
+# CI (2026-12-29): mktemp -d is 700 <runner-uid 1001>; the signing container
+# (buildbot, uid 1000) must traverse /stage and WRITE packages.adb/index.json
+# into /stage/$ARCH — real Linux perms on runner bind mounts (the Mac Docker
+# VM relaxed these invisibly). chmod a+rX on the tree + wx on the arch dir.
+chmod 755 "$STAGE"; chmod 777 "$STAGE/$ARCH"
 
 echo "== preconditions: exactly one wpad-openssl AND one hostapd-common in apks/$ARCH/ =="
 # find (not ls|wc): absent globs must not fail the pipeline — pipefail would
