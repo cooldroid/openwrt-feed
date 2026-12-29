@@ -63,10 +63,16 @@ ImageBuilder is CT-106/ASU territory and already has its own cache).
 Honest hit window: `version_code` bumps with essentially any openwrt main
 commit (≈ daily), so this caches **within-day iteration** — FT patch
 sessions, re-run ladders, aarch64 bring-up — not multi-day cadence. A miss
-pays the normal cold bootstrap *plus* the pack (~1-2 min); a hit saves
+pays the normal cold bootstrap *plus* the pack (~2 min); a hit saves
 ~10+ min. The private signing key is never stored in the cache (stripped at
 save, re-seeded at restore). Watch the 10 GB repo cache limit once aarch64
 runs join (its volume is much larger); LRU eviction absorbs it.
+
+Measured 2026-12-29 (mipsel, same snapshot, 4-core runner): **cold run
+24m37s** (bootstrap 1m45, compile 14m33, pack+save ~2m) vs **warm run
+12m13s** (cache restore ~75s, stamp validation + key re-seed, hostapd
+clean+recompile 9m02) — 2× end-to-end, and the idempotent "nothing changed"
+publish path was proven live in the same test.
 
 Bust a bad cache: `gh workflow run build-feed.yml -R cooldroid/openwrt-feed
 -f arch=mipsel_24kc -f fresh=true` (deletes the key, cold-bootstraps,
