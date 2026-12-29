@@ -11,33 +11,75 @@ name: build-feed
 # keys/ft-fix-public.pem, private half from the FT_FIX_PRIVATE_KEY secret
 # (NEVER commit it; this repo is public). Router trust (/etc/apk/keys/ft-fix.pem)
 # is unchanged by the CI move.
+#
+# Structure (split 2026-12-29 for per-arch re-runs, ready for JIDU6811
+# aarch64 use once the customs merge upstream):
+#   select    — expands the arch input ("all" → every supported arch) into
+#               the build matrix.
+#   build (<arch>) — one job per arch, fail-fast: false (a failing arch never
+#               cancels the other). bootstrap → guard → compile (sdk-build-
+#               apks.sh) → sign+index on THIS run's SDK volume (sign-feed.sh)
+#               → upload the feed-<arch> artifact.
+#   publish   — docker-free: merges every feed-* artifact that landed into
+#               dist/, commits all arch dirs to gh-pages in ONE unit swap,
+#               verifies each arch live. Runs even on PARTIAL build failure
+#               and publishes the arches that did build (per-arch feed dirs
+#               are independent); re-running a failed build leg via
+#               "Re-run failed jobs" automatically re-runs this dependent
+#               publish job too (GitHub re-runs dependent jobs; successful
+#               build legs keep their artifacts). A publish-side failure
+#               re-runs ONLY this job (~2 min, no rebuild).
+# Re-run:
+#   gh run rerun <run-id> --failed        # failed build legs + publish
+#   gh run rerun --job <job-id>           # a single job
+# (single STEPS inside a job cannot be re-run — jobs are the unit)
 
 on:
   workflow_dispatch:
     inputs:
       arch:
-        description: "Target arch"
+        description: "Target arch (all = every supported arch, in parallel build jobs)"
         type: choice
         default: mipsel_24kc
         options:
           - mipsel_24kc
           - aarch64_cortex-a53
+          - all
 
 permissions:
-  contents: write # push to the gh-pages branch
+  contents: write # publish job pushes to the gh-pages branch
 
 concurrency:
   group: feed-build
-  cancel-in-progress: false # never kill an in-flight publish
+  cancel-in-progress: false # never kill an in-flight build/publish
 
 jobs:
-  build-publish:
-    # ONE job on ONE runner: publish-feed.sh signs on the volume that
-    # sdk-build-apks.sh bootstraps in this same run.
+  select:
+    # expands the arch input (incl. "all") into the build matrix
+    runs-on: ubuntu-latest
+    outputs:
+      arches: ${{ steps.set.outputs.arches }}
+    steps:
+      - name: expand the arch input into a matrix
+        id: set
+        run: |
+          case "${{ inputs.arch }}" in
+            all) echo 'arches=["mipsel_24kc","aarch64_cortex-a53"]' >> "$GITHUB_OUTPUT" ;;
+            mipsel_24kc|aarch64_cortex-a53) echo "arches=[\"${{ inputs.arch }}\"]" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::unsupported arch input '${{ inputs.arch }}'"; exit 1 ;;
+          esac
+
+  build:
+    needs: select
+    name: build (${{ matrix.arch }})
     runs-on: ubuntu-latest
     timeout-minutes: 150
+    strategy:
+      fail-fast: false # one arch failing must not cancel the other
+      matrix:
+        arch: ${{ fromJSON(needs.select.outputs.arches) }}
     env:
-      ARCH: ${{ inputs.arch || 'mipsel_24kc' }}
+      ARCH: ${{ matrix.arch }}
     steps:
       - name: checkout
         uses: actions/checkout@v4
@@ -66,8 +108,46 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: ./sdk-build-apks.sh
 
-      - name: sign + publish the feed to gh-pages
+      - name: sign + index the feed (this run's SDK volume)
+        run: ARCH="$ARCH" ./sign-feed.sh
+
+      - name: upload the signed feed dir
+        uses: actions/upload-artifact@v4
+        with:
+          # artifact name is per-arch so parallel build jobs never collide;
+          # the payload keeps the <arch>/ dir (deepest common ancestor of
+          # stage/), which merge-multiple reassembles into dist/<arch>/
+          name: feed-${{ matrix.arch }}
+          path: stage/
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    # !cancelled(): publish whatever arch legs SUCCEEDED even on partial
+    # build failure; skip only when build never ran (select failed) or was
+    # cancelled. The publish script itself fails loudly if NOTHING landed.
+    if: ${{ !cancelled() && needs.build.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      - name: download the signed feed artifacts
+        # continue-on-error: a missing artifact = that arch's build leg
+        # failed before upload; the arch is simply absent from FEED_SRC and
+        # publish-feed.sh decides whether anything is publishable at all.
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: feed-*
+          merge-multiple: true
+          path: dist/
+
+      - name: publish every built arch to gh-pages + verify live
         env:
           GIT_AUTHOR_NAME: openwrt-feed-ci
           GIT_AUTHOR_EMAIL: ci@users.noreply.github.com
-        run: ARCH="$ARCH" ./publish-feed.sh
+          FEED_SRC: dist/
+        run: ./publish-feed.sh

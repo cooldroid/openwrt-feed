@@ -21,31 +21,47 @@ mid-publish. Only visibility can lag: the Pages CDN caches ~10 min, so a
 router `apk update` right after a republish may briefly see the previous feed
 (coherent, never truncated).
 
-## What each run does
+## How the workflow is structured (jobs = re-run granularity)
 
-`sdk-build-apks.sh` → `publish-feed.sh`, one workflow, one runner:
+Three jobs per run (single *steps* inside a job cannot be re-run — jobs are the unit):
 
-1. **Fresh SDK volume bootstrap** every run (runner volumes never persist) —
-   the SDK-volume-staleness failure class cannot occur in CI. The canonical
-   signing keypair is seeded into the volume (public half committed at
-   `keys/ft-fix-public.pem`, private half from the `FT_FIX_PRIVATE_KEY`
-   secret).
-2. **Feed-pairing guard**: the distfeed `wifi-scripts` release window must
-   still export every symbol our `wpad-openssl` build imports — build fails
-   closed otherwise (dead-radio boot class).
-3. **Build** the FT pair (`wpad-openssl` + `hostapd-common`, matched
-   `PKG_RELEASE` = upstream + 1) via dir-level compile with the variant trim.
-   FT patch at quilt slot **9999**; re-slot if openwrt main ever grows past
-   9999. aarch64 runs also stage the JIDU6811 `ath11k` patches 957-959 +
-   modded BDFs (see `jidu/`).
-4. **Sign + index** (`mkndx` with the canonical key) and commit to the
-   `gh-pages` branch under `<arch>/` (other arch dirs preserved).
-5. **Verify** the live Pages feed answers.
+1. **`select`** — expands the `arch` input, including `all`, into the build matrix.
+2. **`build (<arch>)`** — one job per arch with `fail-fast: false`, so one
+   failing arch never cancels the other: fresh SDK bootstrap → feed-pairing
+   guard → dir-level compile of the FT pair (`wpad-openssl` +
+   `hostapd-common`, matched `PKG_RELEASE` = upstream + 1, variant trim;
+   FT patch at quilt slot **9999** — re-slot if main ever grows past 9999)
+   → sign + index on the same run's SDK volume (`sign-feed.sh`) → uploads
+   the `feed-<arch>` artifact. aarch64 runs also stage the JIDU6811
+   `ath11k` patches 957-959 + modded BDFs (see `jidu/`).
+3. **`publish`** — docker-free by design: merges every `feed-*` artifact that
+   landed into `dist/`, commits **all arch dirs in one unit swap** to the
+   `gh-pages` branch (other arch dirs preserved), verifies each arch live.
+   Runs even on *partial* build failure and publishes the arches that did
+   build (per-arch feed dirs are independent consumers).
+
+**Failure recipe** (this is why the split exists):
+
+```sh
+gh run rerun <run-id> --failed          # failed build legs AND publish (dependent jobs re-run)
+gh run rerun --job <job-id>             # a single job
+```
+
+- A **publish-side** failure re-runs only `publish` (~2 min, no rebuild —
+  it consumes the run's artifacts; successful build jobs keep them across
+  re-runs).
+- A **failed build leg** re-runs only that arch's `build` job plus the
+  dependent `publish` (GitHub re-runs dependent jobs with the re-run one);
+  the successful legs' artifacts are still there, so the fixed arch joins
+  them and everything publishes together.
+- Re-runs are possible up to 30 days after the run, max 50 per run.
 
 ## Manual dispatch (no schedule, by decision 2026-12-29)
 
 ```sh
 gh workflow run build-feed.yml -R cooldroid/openwrt-feed -f arch=mipsel_24kc
+gh workflow run build-feed.yml -R cooldroid/openwrt-feed -f arch=aarch64_cortex-a53
+gh workflow run build-feed.yml -R cooldroid/openwrt-feed -f arch=all   # both, in parallel
 gh run watch -R cooldroid/openwrt-feed   # or watch from the Actions tab
 ```
 
@@ -86,8 +102,14 @@ prefer never rotating it.
 
 ```sh
 cp .../ft-fix-private.pem keys/          # gitignored
-ARCH=mipsel_24kc ./sdk-build-apks.sh && ARCH=mipsel_24kc ./publish-feed.sh
+ARCH=mipsel_24kc ./sdk-build-apks.sh
+ARCH=mipsel_24kc ./sign-feed.sh
+FEED_SRC=stage ./publish-feed.sh
 ```
+
+Same job split as CI: sign-feed.sh needs the SDK volume sdk-build-apks.sh
+just bootstrapped; publish-feed.sh is docker-free and consumes any dir of
+`<arch>/` trees (`FEED_SRC`, default `dist/`).
 
 Publishing against gh-pages from a local clone also works
 (`GH_PAGES_BRANCH`/`FEED_BASE_URL` env overridable) — fetch/push of the

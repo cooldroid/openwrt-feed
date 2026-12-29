@@ -1,5 +1,10 @@
-# build outputs (published to gh-pages, not tracked here)
+# build outputs (published to gh-pages, not tracked here):
+#   apks/  — sdk-build-apks.sh output
+#   stage/ — sign-feed.sh output (= upload-artifact source in CI)
+#   dist/  — publish-feed.sh input in CI (downloaded feed-<arch> artifacts)
 apks/
+stage/
+dist/
 *.log
 # canonical private signing key for LOCAL runs — CI injects it via the
 # FT_FIX_PRIVATE_KEY secret; it must never be committed
