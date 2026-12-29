@@ -1,0 +1,14 @@
+{
+  "version": 2,
+  "architecture": "aarch64_cortex-a53",
+  "packages": {
+    "hostapd-common": "2026.12.03~96e58eab-r7",
+    "ipq-wifi-jiorouter_ax6000-jidu6811": "2026.12.23~80eebd66-r3",
+    "kmod-ath11k": "6.18.68.7.2-r26",
+    "kmod-ath11k-ahb": "6.18.68.7.2-r26",
+    "kmod-ath11k-pci": "6.18.68.7.2-r26",
+    "kmod-cfg80211": "6.18.68.7.2-r26",
+    "kmod-mac80211": "6.18.68.7.2-r26",
+    "wpad-openssl": "2026.12.03~96e58eab-r7"
+  }
+}
