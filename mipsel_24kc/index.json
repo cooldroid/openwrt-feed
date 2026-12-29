@@ -1,0 +1,8 @@
+{
+  "version": 2,
+  "architecture": "mipsel_24kc",
+  "packages": {
+    "hostapd-common": "2026.12.03~96e58eab-r7",
+    "wpad-openssl": "2026.12.03~96e58eab-r7"
+  }
+}
