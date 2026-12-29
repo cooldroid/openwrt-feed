@@ -82,6 +82,10 @@ if [ "$mode" = key ]; then
   exit 0
 fi
 
+# (save/restore both operate on a workspace archive path; cache/ does NOT
+# exist on a fresh checkout — create it BEFORE resolving the absolute path,
+# or the cd below fails — live CI lesson 2026-12-29, run 52517056935)
+mkdir -p "$(dirname "$SDK_CACHE_ARCHIVE")"
 OUTDIR="$(cd "$(dirname "$SDK_CACHE_ARCHIVE")" && pwd)"
 OUTNAME="$(basename "$SDK_CACHE_ARCHIVE")"
 
