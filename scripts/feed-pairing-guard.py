@@ -27,10 +27,21 @@ resurrect the companion (sdk-build-apks.sh.trio-20261225 backup).
 Usage: feed-pairing-guard.py <openwrt-main-tarball>
 """
 import json
+import os
 import re
 import sys
 import tarfile
 import urllib.request
+
+# CI (2026-12-29, cooldroid/openwrt-feed): unauthenticated api.github.com from
+# GitHub-hosted runners 403s with rate-limit-exceeded (shared/NATed runner IPs
+# burn the 60/hr anon budget). GITHUB_API_TOKEN or GITHUB_TOKEN (the workflow
+# passes the job token) authenticates the ONE api.github.com call; the
+# raw.githubusercontent.com fetches are left plain (different, generous
+# budget, worked fine on runners). Empty env = unauthenticated (Mac behavior).
+TOKEN = (os.environ.get("GITHUB_API_TOKEN")
+         or os.environ.get("GITHUB_TOKEN")
+         or "").strip()
 
 # Last N release-bump commits = plausible distfeed versions at build/flash
 # time (observed lag 2026-12-25: main r12, feed r11 — one bump; 3 = margin).
@@ -43,7 +54,11 @@ WPA_SUPPLICANT_UC = "package/network/services/hostapd/files/wpa_supplicant.uc"
 
 
 def fetch(url):
-    with urllib.request.urlopen(url, timeout=60) as r:
+    req = urllib.request.Request(url)
+    if TOKEN and url.startswith("https://api.github.com/"):
+        req.add_header("Authorization", "Bearer " + TOKEN)
+        req.add_header("Accept", "application/vnd.github+json")
+    with urllib.request.urlopen(req, timeout=60) as r:
         return r.read()
 
 

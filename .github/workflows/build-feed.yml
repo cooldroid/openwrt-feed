@@ -61,6 +61,9 @@ jobs:
       - name: build the FT apks (fresh SDK bootstrap + dir-level compile)
         env:
           FT_FIX_PRIVATE_KEY_FILE: ${{ runner.temp }}/ft-fix-private.pem
+          # authenticates the feed-pairing guard's api.github.com call —
+          # runner-IP anonymous quota is exhausted by shared/NATed traffic
+          GITHUB_TOKEN: ${{ github.token }}
         run: ./sdk-build-apks.sh
 
       - name: sign + publish the feed to gh-pages
