@@ -1,13 +1,13 @@
 #!/bin/bash
-# sign-feed.sh (2026-12-29, cooldroid/openwrt-feed) — the volume-DEPENDENT half
-# of the feed pipeline: pair preconditions + mkndx signing on THIS run's
-# bootstrapped SDK volume + index.json generation + key-drift check. Output
-# lands at stage/<arch>/ (gitignored) for the artifact-upload step of the
-# build job. The docker-FREE half (gh-pages commit + live verify) is
-# publish-feed.sh, which runs in its own job from the uploaded artifact —
-# so a publish-side failure re-runs WITHOUT rebuilding.
-# MUST run in the SAME CI job (same runner, same SDK volume) as
-# sdk-build-apks.sh.
+# sign-feed.sh (2026-12-29; docker-free rework 2026-12-30) — the SDK-dependent
+# half of the feed pipeline: pair preconditions + mkndx signing with the SDK
+# tree's own apk host binary (same job, same runner, no containers) +
+# index.json generation + key-drift check. Output lands at stage/<arch>/
+# (gitignored) for the artifact-upload step of the build job. The docker-FREE
+# half (gh-pages commit + live verify) is publish-feed.sh, which runs in its
+# own job from the uploaded artifact — so a publish/verify failure re-runs
+# WITHOUT rebuilding.
+# MUST run in the SAME CI job as sdk-build-apks.sh (uses ./sdk).
 #
 # Feed URL: https://cooldroid.github.io/openwrt-feed/<arch>/packages.adb
 # Signing key policy (unchanged since 2026-12-25): ONE canonical keypair
@@ -24,27 +24,16 @@ KEYS_DIR="$BUILD_DIR/keys"
 STAGE_ROOT=${STAGE_ROOT:-$BUILD_DIR/stage}
 
 # ---- arch (must match the sdk-build-apks.sh run that made the apks) -----------
-# CI: each job signs on ITS OWN bootstrapped volume (the Mac used the resident
-# mt7621 volume for every arch — runners only have the build run volume; any
-# volume works: the x86_64 apk host binary signs any-arch packages, mkndx is
-# arch-agnostic, and the canonical key eliminates per-arch keys).
 ARCH=${ARCH:-mipsel_24kc}
 case "$ARCH" in
-  mipsel_24kc)        SDK_VOLUME=openwrt-mt7621-sdk;  SDK_IMAGE=openwrt/sdk:ramips-mt7621-SNAPSHOT ;;
-  aarch64_cortex-a53) SDK_VOLUME=openwrt-ipq95xx-sdk; SDK_IMAGE=openwrt/sdk:qualcommbe-ipq95xx-SNAPSHOT ;;
-  *) echo "ERROR: unknown ARCH=$ARCH (supported: mipsel_24kc, aarch64_cortex-a53)"; exit 1 ;;
+  mipsel_24kc|aarch64_cortex-a53) SDK_ROOT=$BUILD_DIR/sdk ;;
+  *) echo "ERROR: unknown ARCH (supported: mipsel_24kc, aarch64_cortex-a53)"; exit 1 ;;
 esac
 APKS_DIR="$BUILD_DIR/apks/$ARCH"
 
 mkdir -p "$KEYS_DIR"
 rm -rf "$STAGE_ROOT/$ARCH"          # local-run hygiene: never mix stale staged files in
 mkdir -p "$STAGE_ROOT/$ARCH"
-# CI (2026-12-29): the GitHub runner user is uid 1001 while the signing
-# container runs as buildbot uid 1000 — bind mounts apply REAL Linux perms
-# (the Mac Docker VM relaxed them invisibly for months). buildbot must
-# traverse the stage tree and WRITE packages.adb/index.json into the arch dir.
-chmod 755 "$STAGE_ROOT"; chmod 777 "$STAGE_ROOT/$ARCH"
-STAGE="$STAGE_ROOT"
 
 echo "== preconditions: exactly one wpad-openssl AND one hostapd-common in apks/$ARCH/ =="
 # MATCHED PAIR since 2026-12-25: apk pins same-source deps exactly
@@ -69,40 +58,31 @@ HCREL=$(find "$APKS_DIR" -maxdepth 1 -name "hostapd-common-*.apk" | sed -n "s/.*
 [ "$WPREL" = "$HCREL" ] || { echo "ERROR: pair releases differ (wpad r$WPREL vs hostapd-common r$HCREL) — re-run sdk-build-apks.sh to build a matched pair"; exit 1; }
 ls "$APKS_DIR/"*.apk
 
-echo "== sign packages.adb + build index.json (SDK volume, docker) =="
-# ARCH is passed as an ENV VAR into the container because the single-quoted
-# bash body below only sees container-side expansion, never the host shell
-docker run --rm \
-  -e ARCH=$ARCH \
-  -v "$SDK_VOLUME":/builder -v "$APKS_DIR":/out:ro \
-  -v "$STAGE":/stage -v "$BUILD_DIR/scripts":/mijs:ro \
-  "$SDK_IMAGE" bash -ec '
-set -o pipefail
-APK=/builder/staging_dir/host/bin/apk
-[ -x "$APK" ] || { echo "ERROR: SDK apk host binary missing (refresh SDK volume via sdk-build-apks.sh step 0)"; exit 1; }
-[ -f /builder/private-key.pem ] || { echo "ERROR: SDK private-key.pem missing"; exit 1; }
-cd /stage/$ARCH
-cp /out/*.apk .
+echo "== sign packages.adb + build index.json (SDK host apk binary, direct) =="
+# Docker-free (2026-12-30): the extracted SDK tree carries its own apk host
+# binary — mkndx/adbdump are arch-agnostic, so any bootstrapped tree signs
+# any arch. The canonical key eliminates per-arch keys.
+APK="$SDK_ROOT/staging_dir/host/bin/apk"
+[ -x "$APK" ] || { echo "ERROR: SDK apk host binary missing at $APK — run sdk-build-apks.sh first"; exit 1; }
+[ -f "$SDK_ROOT/private-key.pem" ] || { echo "ERROR: SDK private-key.pem missing"; exit 1; }
+cd "$STAGE_ROOT/$ARCH"
+cp "$APKS_DIR/"*.apk .
 rm -f packages.adb index.json adbdump.json
-"$APK" mkndx --keys-dir /builder --sign /builder/private-key.pem --output packages.adb *.apk
+"$APK" mkndx --keys-dir "$SDK_ROOT" --sign "$SDK_ROOT/private-key.pem" --output packages.adb *.apk
 [ -s packages.adb ] || { echo "ERROR: mkndx produced empty packages.adb"; exit 1; }
 "$APK" adbdump --format json packages.adb > adbdump.json
-python3 /mijs/make-index-json.py -a $ARCH -f apk - < adbdump.json > index.json
+python3 "$BUILD_DIR/scripts/make-index-json.py" -a "$ARCH" -f apk - < adbdump.json > index.json
 rm -f adbdump.json
 echo "feed package index ($ARCH):"
 python3 -c "import json; [print(\"  \", n, v) for n, v in sorted(json.load(open(\"index.json\"))[\"packages\"].items())]"
-'
 
 echo "== verify SDK public key against the canonical keyring =="
-# The signing volume public key MUST equal the canonical copy: drift means
-# the volume was bootstrapped without the canonical seed and its apks would
-# fail trust on routers + ASU (UNTRUSTED — proven live 2026-12-25, aarch64).
-VOL_PUB_TMP=$(mktemp "${TMPDIR:-/tmp}/ft-pub.XXXXXX")
-docker run --rm -v "$SDK_VOLUME":/builder:ro alpine cat /builder/public-key.pem > "$VOL_PUB_TMP"
-cmp -s "$VOL_PUB_TMP" "$KEYS_DIR/ft-fix-public.pem" \
-  || { echo "ERROR: SDK volume public key DRIFTED from keys/ft-fix-public.pem — re-run sdk-build-apks.sh (its seed step fixes the volume)"; rm -f "$VOL_PUB_TMP"; exit 1; }
-rm -f "$VOL_PUB_TMP"
-echo "  OK volume public key == keys/ft-fix-public.pem"
+# The signing tree public key MUST equal the canonical copy: drift means the
+# tree was bootstrapped without the canonical seed and its apks would fail
+# trust on routers + ASU (UNTRUSTED — proven live 2026-12-25, aarch64).
+cmp -s "$SDK_ROOT/public-key.pem" "$KEYS_DIR/ft-fix-public.pem" \
+  || { echo "ERROR: SDK public key DRIFTED from keys/ft-fix-public.pem — re-run sdk-build-apks.sh (its bootstrap seeds the canonical pair)"; exit 1; }
+echo "  OK SDK public key == keys/ft-fix-public.pem"
 
 echo
 echo "=== DONE: signed feed staged at $STAGE_ROOT/$ARCH ==="

@@ -1,7 +1,6 @@
 name: build-feed
 
-# Custom FT-fix apk feed (openwrt PR #26652) — CI replacement for the
-# Mac-Docker sdk-build-apks.sh + publish-ft-feed.sh pipeline (2026-12-29).
+# Custom FT-fix apk feed (openwrt PR #26652) — CI for cooldroid/openwrt-feed.
 # MANUAL DISPATCH ONLY (user decision): rebuild triggers stay human —
 # (1) upstream bumps the hostapd base version, (2) wifi-scripts reaches our
 # release, (3) PR #26652 is force-pushed or merged, (4) an ABI simulate-check
@@ -9,33 +8,46 @@ name: build-feed
 #   https://cooldroid.github.io/openwrt-feed/<arch>/packages.adb
 # Signing: canonical ft-fix keypair — public half committed at
 # keys/ft-fix-public.pem, private half from the FT_FIX_PRIVATE_KEY secret
-# (NEVER commit it; this repo is public; it is also NEVER cached — the SDK
-# volume cache strips it at save and re-seeds at restore).
+# (NEVER commit it; this repo is public; it is also NEVER cached).
+#
+# DOCKER-FREE (2026-12-30, user decision): builds run the way a Linux box
+# would — the snapshot SDK tarball is fetched from downloads.openwrt.org,
+# sha256-verified and unpacked into ./sdk/, and everything (feeds, hostapd
+# compile, mkndx signing) runs as plain bash on the runner. No docker images,
+# no volumes, no uid traps.
 #
 # Structure (split 2026-12-29 for per-arch re-runs, ready for JIDU6811
 # aarch64 use once the customs merge upstream):
 #   select    — expands the arch input (incl. "all") into the build matrix.
-#   build (<arch>) — one job per arch, fail-fast: false (a failing arch never
-#               cancels the other). SDK volume cache (key = arch + upstream
-#               snapshot version_code — sdk-volume-cache.sh): a hit makes
-#               the run WARM (only hostapd cleans +
-#               recompiles; the mac80211 backport sweep + openssl stamps stay
-#               in the volume). Then guard -> compile (sdk-build-apks.sh) ->
-#               sign+index (sign-feed.sh) -> feed-<arch> artifact ->
-#               cache save. `fresh: true` busts the cache (deletes the old
-#               key first, cold bootstrap, re-saves).
+#   build (<arch>) — one job per arch, fail-fast: false. SDK-tree cache
+#               (actions/cache on ./sdk, key sdkvol-<arch>-<version_code> —
+#               KEY FORMAT FROZEN per user decision 2026-12-30) + ccache
+#               (./.ccache, own per-run keys with prefix fallback) →
+#               feed-pairing guard → SDK bootstrap-or-keep (snapshot stamp
+#               fail-closed) → dir-level compile with ccache → sign+index
+#               (sign-feed.sh) → feed-<arch> artifact → cache saves.
+#               `fresh: true` busts the SDK-tree cache (cold bootstrap,
+#               deletes the old key first).
 #   publish   — docker-free: merges every feed-* artifact that landed into
-#               dist/, commits all arch dirs to gh-pages in ONE unit swap,
-#               verifies each arch live. Runs even on PARTIAL build failure
-#               and publishes the arches that did build; re-running a failed
+#               dist/, commits all arch dirs to gh-pages in ONE unit swap
+#               (with a re-prepare retry loop for the cross-arch push race),
+#               verifies each arch live. Runs on PARTIAL build failure and
+#               publishes the arches that did build; re-running a failed
 #               build leg via "Re-run failed jobs" automatically re-runs this
-#               dependent publish job too. A publish-side failure re-runs
-#               ONLY this job (~2 min, no rebuild).
-# Cache policy in one line: key = arch + upstream snapshot version_code, NO
-# prefix/age fallback keys — anything older than the current snapshot is the
-# SDK-staleness class (2026-12-11 lesson); a miss is the normal cold
-# bootstrap. The docker image id is deliberately NOT in the key: image ids
-# move independently of version_code and Actions caches are immutable.
+#               dependent publish job too.
+#
+# Cache policy:
+#   SDK tree (sdkvol-<arch>-<version_code>) — NO prefix/age fallback keys:
+#   anything older than the current snapshot is the SDK-staleness class
+#   (2026-12-11 lesson); a miss is the normal cold bootstrap, and a restore
+#   that yields an invalid/old-format tree PURGES the key (gh cache delete)
+#   so the fresh tree is re-savable — a poisoned key can never survive a
+#   single run (immutability worked around, key format never changes).
+#   ccache (ccache-<arch>-...) — prefix fallback IS safe here, deliberately:
+#   ccache is content-addressed and self-validating, so stale or
+#   cross-snapshot content can only affect hit-rate, never artifacts. New
+#   save key every run (run_number.run_attempt) so the grown cache is always
+#   persisted; generations age out via GitHub's 7-day/LRU eviction.
 # Re-run:
 #   gh run rerun <run-id> --failed        # failed build legs + publish
 #   gh run rerun --job <job-id>           # a single job
@@ -53,17 +65,13 @@ on:
           - aarch64_cortex-a53
           - all
       fresh:
-        description: "Bust the SDK volume cache for this arch (cold bootstrap; use after a stale-warm build failure)"
+        description: "Bust the SDK-tree cache for this arch (cold bootstrap + cold ccache; use after a stale-warm build failure)"
         type: boolean
         default: false
 
 permissions:
   contents: write # publish job pushes to the gh-pages branch
-  actions: write  # SDK volume cache save + `gh cache delete` on fresh runs
-
-concurrency:
-  group: feed-build
-  cancel-in-progress: false # never kill an in-flight build/publish
+  actions: write  # cache save + `gh cache delete` (fresh runs + poisoned-key purge)
 
 jobs:
   select:
@@ -85,7 +93,17 @@ jobs:
     needs: select
     name: build (${{ matrix.arch }})
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    # measured worst case: aarch64 cold 26 min (2026-12-29, docker era) —
+    # 75 = ~3x that; a hung build fails in 75 min instead of burning 150
+    timeout-minutes: 75
+    concurrency:
+      # per-ARCH serialization only: a 26-min in-flight aarch64 build must
+      # not queue an urgent mipsel re-run behind it, and `all` dispatches
+      # must not block single-arch ones. Same-arch dispatches still queue
+      # politely (never kill an in-flight build). The now-possible
+      # cross-arch gh-pages push race is handled by the publish retry loop.
+      group: feed-build-${{ matrix.arch }}
+      cancel-in-progress: false
     strategy:
       fail-fast: false # one arch failing must not cancel the other
       matrix:
@@ -109,64 +127,121 @@ jobs:
           [ "$(tail -c1 "$RUNNER_TEMP/ft-fix-private.pem")" = "" ] || printf '\n' >> "$RUNNER_TEMP/ft-fix-private.pem"
           chmod 600 "$RUNNER_TEMP/ft-fix-private.pem"
 
-      - name: compute the SDK volume cache key (current upstream snapshot)
+      - name: compute the upstream snapshot + cache keys
         id: sdkkey
         run: |
-          OUT=$(./sdk-volume-cache.sh key)
-          echo "$OUT"
-          VCODE=$(printf '%s\n' "$OUT" | sed -n 's/^snapshot: //p')
-          KEY=$(printf '%s\n' "$OUT" | sed -n 's/^key: //p')
-          [ -n "$VCODE" ] && [ -n "$KEY" ] || { echo "ERROR: cache key parse failed"; exit 1; }
+          case "$ARCH" in
+            mipsel_24kc)        T=ramips/mt7621 ;;
+            aarch64_cortex-a53) T=qualcommbe/ipq95xx ;;
+          esac
+          VCODE=$(curl -fsSL "https://downloads.openwrt.org/snapshots/targets/$T/profiles.json" \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["version_code"])') \
+            || { echo "ERROR: could not fetch version_code for $T"; exit 1; }
+          [ -n "$VCODE" ] || { echo "ERROR: empty version_code"; exit 1; }
           {
             echo "vcode=$VCODE"
-            echo "key=$KEY"
+            echo "sdkkey=sdkvol-$ARCH-$VCODE"
           } >> "$GITHUB_OUTPUT"
+          echo "upstream snapshot: $VCODE"
+          echo "SDK-tree cache key: sdkvol-$ARCH-$VCODE (format frozen — payload only is validated)"
 
-      - name: bust the SDK volume cache (fresh run)
+      - name: bust the SDK-tree cache (fresh run)
         if: ${{ inputs.fresh == true }}
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh cache delete "${{ steps.sdkkey.outputs.key }}" -R "$GITHUB_REPOSITORY" || echo "  (nothing to delete)"
+        run: gh cache delete "${{ steps.sdkkey.outputs.sdkkey }}" -R "$GITHUB_REPOSITORY" || echo "  (nothing to delete)"
 
-      - name: restore the SDK volume cache
-        id: volcache
+      - name: restore the SDK tree
+        id: sdktree
         if: ${{ inputs.fresh != true }}
         uses: actions/cache/restore@v4
         with:
-          path: cache/sdkvol.tgz
-          key: ${{ steps.sdkkey.outputs.key }}
+          path: sdk/
+          key: ${{ steps.sdkkey.outputs.sdkkey }}
           # NO restore-keys prefix/age fallback on purpose: any older
           # snapshot = the SDK-staleness class (2026-12-11). A miss is
           # the normal cold bootstrap — that miss IS the guarantee.
 
-      - name: materialize + validate the cached SDK volume
-        id: volmat
-        if: ${{ steps.volcache.outputs.cache-hit == 'true' }}
+      - name: validate the restored SDK tree (fail closed; purge poisoned keys)
+        id: treeval
         env:
-          FT_FIX_PRIVATE_KEY_FILE: ${{ runner.temp }}/ft-fix-private.pem
-          SDK_CACHE_ARCHIVE: cache/sdkvol.tgz
-          # snapshot stamp only — the image id is deliberately not validated
-          # (may legitimately differ: bootstrapper image rebuilt mid-snapshot)
-          SDK_EXPECT_SNAPSHOT: ${{ steps.sdkkey.outputs.vcode }}
-        run: ./sdk-volume-cache.sh restore
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ ! -f sdk/rules.mk ]; then
+            echo "no usable SDK tree (cache miss or old payload) — cold bootstrap"
+            # poisoned-key purge: if THIS key claimed a hit but the tree is
+            # unusable (e.g. an old-format entry under the frozen key), delete
+            # it so the fresh tree is savable — immutability worked around,
+            # key format never touched
+            if [ "${{ steps.sdktree.outputs.cache-hit }}" = "true" ]; then
+              echo "cache-hit without a valid tree — purging key ${{ steps.sdkkey.outputs.sdkkey }}"
+              gh cache delete "${{ steps.sdkkey.outputs.sdkkey }}" -R "$GITHUB_REPOSITORY" || true
+            fi
+            rm -rf sdk/
+            echo "restored=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          GOT=$(cat sdk/.sdk_snapshot 2>/dev/null || echo "")
+          if [ "$GOT" != "${{ steps.sdkkey.outputs.vcode }}" ]; then
+            echo "cached tree snapshot '$GOT' != current '${{ steps.sdkkey.outputs.vcode }}' — discarding (SDK tarball changed)"
+            gh cache delete "${{ steps.sdkkey.outputs.sdkkey }}" -R "$GITHUB_REPOSITORY" || true
+            rm -rf sdk/
+            echo "restored=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "SDK tree restored (snapshot stamp validated: $GOT)"
+          # re-seed the canonical pair into the restored tree: entries are
+          # saved WITHOUT the private key (stripped pre-save; public repo —
+          # caches are at-rest copies outside the secret store). Mirrors the
+          # in-script bootstrap seed.
+          cp "$RUNNER_TEMP/ft-fix-private.pem" sdk/private-key.pem
+          cp keys/ft-fix-public.pem sdk/public-key.pem
+          chmod 600 sdk/private-key.pem
+          echo "signing keys re-seeded into the restored tree"
+          echo "restored=true" >> "$GITHUB_OUTPUT"
 
-      - name: disk headroom (informational)
-        run: df -h /
+      - name: restore the ccache (hit-rate only, never artifact correctness)
+        if: ${{ inputs.fresh != true }}
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          # unique per run → never an exact hit; the restore-keys fallback
+          # below serves the most recent generation. Prefix fallback is SAFE
+          # for ccache (content-addressed, self-validating) — the reason it
+          # is banned for the SDK tree does not apply here.
+          key: ccache-${{ matrix.arch }}-${{ steps.sdkkey.outputs.vcode }}-${{ github.run_number }}.${{ github.run_attempt }}
+          restore-keys: |
+            ccache-${{ matrix.arch }}-${{ steps.sdkkey.outputs.vcode }}-
+            ccache-${{ matrix.arch }}-
 
-      - name: build the FT apks (volume bootstrap unless cached + dir-level compile)
+      - name: free runner disk (preinstalled SDK/toolchain junk, ~25GB)
+        # ubuntu-latest starts with ~14-20GB free; cold aarch64 runs (SDK
+        # tree + kernel-module build_dir + ccache) sat near the edge in the
+        # docker era. The well-trodden maximize-space list — the runner's
+        # own node/actions live outside these dirs. ~15s cost.
+        run: |
+          df -h / | sed -n '1p;2p'
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
+            /usr/local/.ghcup /opt/hostedtoolcache/CodeQL 2>/dev/null || true
+          df -h / | tail -1
+
+      - name: build the FT apks (SDK bootstrap-or-keep + dir-level compile with ccache)
         env:
           FT_FIX_PRIVATE_KEY_FILE: ${{ runner.temp }}/ft-fix-private.pem
           # authenticates the feed-pairing guard's api.github.com call —
           # runner-IP anonymous quota is exhausted by shared/NATed traffic
           GITHUB_TOKEN: ${{ github.token }}
-          # SDK_CURRENT_SNAPSHOT: on a cache hit the build script's Step-0
-          # keep-decision requires the restored volume's .sdk_snapshot stamp
-          # to equal this (fail-closed on top of restore-time validation);
-          # on a miss the bootstrap stamps it into the volume.
+          # SDK_CURRENT_SNAPSHOT: the build script's keep-decision requires
+          # the tree's .sdk_snapshot stamp to equal this (fail-closed on top
+          # of the restore-time validation above); on a miss the bootstrap
+          # stamps it into the fresh tree.
           SDK_CURRENT_SNAPSHOT: ${{ steps.sdkkey.outputs.vcode }}
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
         run: ./sdk-build-apks.sh
 
-      - name: sign + index the feed (this run's SDK volume)
+      - name: sign + index the feed (this run's SDK tree)
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
         run: ARCH="$ARCH" ./sign-feed.sh
 
       - name: upload the signed feed dir
@@ -180,24 +255,36 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-      - name: pack the SDK volume for the cache (warm-build id)
-        if: ${{ success() && steps.volmat.outputs.restored != 'true' }}
-        env:
-          SDK_CACHE_ARCHIVE: cache/sdkvol.tgz
-        run: ./sdk-volume-cache.sh save
+      - name: strip the signing key from the tree before caching
+        # runs on EVERY successful build leg (hit or miss): the entry must
+        # never contain the private key; the validate step re-seeds it
+        # post-restore, the in-script bootstrap seeds fresh runs
+        if: ${{ success() }}
+        run: |
+          rm -f sdk/private-key.pem
+          echo "stripped sdk/private-key.pem (re-seeded post-restore on every hit)"
 
-      - name: save the SDK volume cache
-        if: ${{ success() && steps.volmat.outputs.restored != 'true' }}
+      - name: save the SDK tree for the next run
+        # SKIPPED on a restored (valid hit) run: the key is frozen and
+        # immutable, so the same key cannot re-save. The purge step above
+        # is what keeps this from ever dead-ending: an invalid tree deletes
+        # the key first, so this save always has a free slot when it runs.
+        if: ${{ success() && steps.treeval.outputs.restored != 'true' }}
         uses: actions/cache/save@v4
         with:
-          path: cache/sdkvol.tgz
-          key: ${{ steps.sdkkey.outputs.key }}
-          # A cache-hit run does NOT re-save: the key is immutable, so the
-          # volume's growth since restore (new FT patch content, rebuilt
-          # hostapd) is not persisted until the next image/snapshot move
-          # changes the key. Accepted trade: the next within-day run restores
-          # the older but still-warm base (the mac80211 sweep + openssl
-          # stamps predate that hostapd rebuild anyway).
+          path: sdk/
+          key: ${{ steps.sdkkey.outputs.sdkkey }}
+
+      - name: save the ccache (new generation every run)
+        # always saved, on a fresh unique key (run_number.run_attempt):
+        # ccache grew during this run (new FT patch objects, new snapshot
+        # objects) and must persist for the NEXT run even when the SDK-tree
+        # key could not re-save. Generations age out via 7-day/LRU eviction.
+        if: ${{ success() }}
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ccache-${{ matrix.arch }}-${{ steps.sdkkey.outputs.vcode }}-${{ github.run_number }}.${{ github.run_attempt }}
 
   publish:
     needs: build

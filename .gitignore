@@ -1,15 +1,12 @@
 # build outputs (published to gh-pages, not tracked here):
-#   apks/  — sdk-build-apks.sh output
-#   stage/ — sign-feed.sh output (= upload-artifact source in CI)
-#   dist/  — publish-feed.sh input in CI (downloaded feed-<arch> artifacts)
-#   cache/ — sdk-volume-cache.sh archive (Actions cache path in CI)
+#   apks/    — sdk-build-apks.sh output
+#   stage/   — sign-feed.sh output (= upload-artifact source in CI)
+#   dist/    — publish-feed.sh input in CI (downloaded feed-<arch> artifacts)
+#   sdk/     — extracted OpenWrt SDK tree (bootstrap output; Actions-cache payload)
+#   .ccache/ — ccache object cache (Actions-cache payload, own per-run keys)
 apks/
 stage/
 dist/
-cache/
+sdk/
+.ccache/
 *.log
-# canonical private signing key for LOCAL runs — CI injects it via the
-# FT_FIX_PRIVATE_KEY secret; it must never be committed
-keys/ft-fix-private.pem
-.DS_Store
-__pycache__/

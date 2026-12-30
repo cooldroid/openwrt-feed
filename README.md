@@ -6,7 +6,11 @@ runners** (no local Docker dependency) and published to **GitHub Pages**.
 
 This is the CI successor of the Mac-side `sdk-build-apks.sh` +
 `publish-ft-feed.sh` pipeline in `~/projects/develop/openwrt/router-upgrade/`
-(moved 2026-12-29). The Mac scripts remain as a local fallback.
+(moved 2026-12-29). The Mac scripts remain as a local fallback; the copies in
+THIS repo are **dedicated to GitHub Actions Linux runners** (2026-12-30,
+user decision) — docker-free, building the way a Linux box would (SDK tarball
+from downloads.openwrt.org, `make` directly on the runner, ccache). Do not
+run them on macOS: the SDK's host tools are Linux ELF binaries.
 
 ## Feed URLs
 
@@ -27,64 +31,84 @@ Three jobs per run (single *steps* inside a job cannot be re-run — jobs are th
 
 1. **`select`** — expands the `arch` input, including `all`, into the build matrix.
 2. **`build (<arch>)`** — one job per arch with `fail-fast: false`, so one
-   failing arch never cancels the other: **SDK volume cache** (see below,
-   a hit makes the run warm) → feed-pairing guard → dir-level compile of
+   failing arch never cancels the other: **SDK-tree + ccache caches** (see
+   below — a hit makes the run warm) → feed-pairing guard → SDK
+   bootstrap-or-keep (snapshot stamp fail-closed) → dir-level compile of
    the FT pair (`wpad-openssl` + `hostapd-common`, matched `PKG_RELEASE` =
-   upstream + 1, variant trim; FT patch at quilt slot **9999** — re-slot if
-   main ever grows past 9999) → sign + index on the same run's SDK volume
-   (`sign-feed.sh`) → uploads the `feed-<arch>` artifact → saves the volume
-   cache. aarch64 runs also stage the JIDU6811 `ath11k` patches 957-959 +
+   upstream + 1, variant trim, ccache; FT patch at quilt slot **9999** —
+   re-slot if main ever grows past 9999) → sign + index with the same run's
+   SDK tree (`sign-feed.sh`) → uploads the `feed-<arch>` artifact → saves
+   the caches. aarch64 runs also stage the JIDU6811 `ath11k` patches 957-959 +
    modded BDFs (see `jidu/`).
-3. **`publish`** — docker-free by design: merges every `feed-*` artifact that
+3. **`publish`** — merges every `feed-*` artifact that
    landed into `dist/`, commits **all arch dirs in one unit swap** to the
-   `gh-pages` branch (other arch dirs preserved), verifies each arch live.
+   `gh-pages` branch (other arch dirs preserved; a re-prepare/re-push retry
+   loop closes the cross-arch race made possible by per-arch build
+   concurrency), verifies each arch live.
    Runs even on *partial* build failure and publishes the arches that did
    build (per-arch feed dirs are independent consumers).
 
-## Runner caches (SDK volume → warm builds)
+## Runner caches (SDK tree + ccache → warm builds)
 
-What is cached: the **SDK docker volume** per arch (`sdk-volume-cache.sh`) —
-the SDK tree + feeds + `build_dir` stamps. On a hit, the next run is *warm*:
-feeds are incremental and only hostapd cleans + recompiles; the one-time
-mac80211 backport sweep and openssl builds (measured: ~14.5 of the 18-minute
-compile leg) are stamp-retained in the volume. That is also the answer to
-"can builds be cached" — the build state lives in the volume, so the volume
-cache IS the build cache (apk artifacts themselves are per-run, via the
-`feed-<arch>` artifacts).
+What is cached, and why it is two separate caches with two opposite policies:
 
-Cache key = `arch + upstream snapshot version_code` — the one stamp that
-pins what is *in* the volume — re-validated after unpack, fail-closed (a
-corrupted archive wipes into a cold bootstrap, never a stale build). There is
-deliberately **no prefix/age fallback**: an older snapshot is the
-SDK-staleness class (2026-12-11 lesson). The docker **image id is
-deliberately not in the key**: image ids move independently of
-`version_code` and Actions caches are immutable, so with the image id in the
-key an image rebuild mid-snapshot would orphan the entry (restore →
-validation fail → wipe → cold bootstrap → save skipped, every run until
-`version_code` moves). Instead the build script treats the snapshot stamp as
-authoritative on CI — an image-id change with the same snapshot is a logged
-note, not a refresh (the Mac's resident-volume flow keeps its image-id
-guard). The openwrt/sdk docker image itself and the IB tarball are NOT cached
-here (pull ≈ 26 s, cheaper than any save/load dance; the ImageBuilder is
-CT-106/ASU territory and already has its own cache).
+1. **SDK tree** (`sdk/` — SDK tree + feeds + `build_dir` stamps + `dl/`),
+   under key **`sdkvol-<arch>-<version_code>`**. THE KEY FORMAT IS FROZEN
+   (user decision 2026-12-30) — what the entry *contains* is validated
+   instead: a restore that yields anything other than a tree whose
+   `.sdk_snapshot` stamp equals the live upstream `version_code` is
+   discarded, AND the key is purged (`gh cache delete`) so the fresh tree is
+   immediately re-savable (Actions caches are immutable — without the purge,
+   a bad entry under a frozen key would dead-end the key). There is
+   deliberately **no prefix/age fallback**: an older snapshot is the
+   SDK-staleness class (2026-12-11 lesson — old mac80211 headers vs
+   live-main hostapd quilt patches). A miss (or purge) is the normal cold
+   bootstrap: curl the SDK tarball, sha256-verify, unpack, stamp.
+2. **ccache** (`.ccache/`, `CCACHE_MAXSIZE` 2 GB), under per-run keys
+   `ccache-<arch>-<version_code>-<run_number>.<run_attempt>` **with prefix
+   restore-key fallback** (`ccache-<arch>-<vcode>-` then `ccache-<arch>-`).
+   Prefix fallback is deliberately SAFE here and banned for the SDK tree:
+   ccache is content-addressed and self-validating, so stale or
+   cross-snapshot content can only degrade hit-rate, never artifact
+   correctness. The unique save key means every run persists its grown
+   cache (new FT-patch objects, new snapshot objects); generations age out
+   via GitHub's 7-day-unused/LRU eviction. `CONFIG_CCACHE=y` + the apt
+   ccache symlinked into the SDK host tools; `CCACHE_DIR` lives OUTSIDE the
+   SDK tree precisely so it can re-save every run (the tree key cannot).
+
+The mandatory per-run `make package/hostapd/clean` (the FT patch re-copy +
+`PKG_RELEASE` bump must re-quilt + recompile) no longer costs the full
+7-9 min rebuild: with an unchanged FT patch + same toolchain the recompile
+is served from ccache; a changed patch or toolchain correctly misses and
+rebuilds for real. The build log prints ccache stats at the end.
 
 Honest hit window: `version_code` bumps with essentially any openwrt main
-commit (≈ daily), so this caches **within-day iteration** — FT patch
-sessions, re-run ladders, aarch64 bring-up — not multi-day cadence. A miss
-pays the normal cold bootstrap *plus* the pack (~2 min); a hit saves
-~10+ min. The private signing key is never stored in the cache (stripped at
-save, re-seeded at restore). Watch the 10 GB repo cache limit once aarch64
-runs join (its volume is much larger); LRU eviction absorbs it.
+commit (≈ daily), so the SDK-tree cache covers **within-day iteration** (FT
+patch sessions, re-run ladders) — while **ccache survives snapshot moves**
+as long as the toolchain doesn't (its fallback keys deliberately reach back
+past `version_code`), so even the day-after cold bootstrap skips much of the
+compile. The private signing key is never stored in any cache entry: the
+workflow strips `sdk/private-key.pem` before every save and re-seeds the
+canonical pair into the restored tree on every hit (fresh bootstraps seed
+in-script). Watch the 10 GB repo cache limit once
+aarch64 joins (tree + ccache generations per arch); LRU eviction absorbs it.
 
-Measured 2026-12-29 (mipsel, same snapshot, 4-core runner): **cold run
-24m37s** (bootstrap 1m45, compile 14m33, pack+save ~2m) vs **warm run
-12m13s** (cache restore ~75s, stamp validation + key re-seed, hostapd
-clean+recompile 9m02) — 2× end-to-end, and the idempotent "nothing changed"
-publish path was proven live in the same test.
+Measured baseline (docker era, mipsel, same snapshot, 4-core runner):
+**cold 24m37s / warm 12m13s** — the docker-free + ccache rework is expected
+to beat both (no image pull/volume bootstrap, direct zstd tarball, cached
+recompiles); first post-review runs will establish the new baseline.
+(Worst case overall: cold aarch64 26 min — `timeout-minutes: 75` ≈ 3×.)
+
+Other throughput/perf hardening: build-job **concurrency is
+per-arch** (`feed-build-<arch>`) so a long aarch64 build never queues an
+urgent mipsel re-run (same-arch dispatches still serialize; the possible
+cross-arch gh-pages push race is handled by a re-prepare/re-push retry loop
+in `publish-feed.sh`), and each build leg **frees ~25 GB of preinstalled
+runner junk** (Android SDK, dotnet, ghc, CodeQL) before the build.
 
 Bust a bad cache: `gh workflow run build-feed.yml -R cooldroid/openwrt-feed
--f arch=mipsel_24kc -f fresh=true` (deletes the key, cold-bootstraps,
-re-saves).
+-f arch=mipsel_24kc -f fresh=true` (deletes the SDK key, cold-bootstraps
+with an empty ccache, re-saves both).
 
 **Failure recipe** (this is why the split exists):
 

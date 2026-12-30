@@ -86,30 +86,40 @@ echo "== publish to the gh-pages branch ($GH_PAGES_BRANCH) =="
 # that produced the live 2026-12-25 owup UNTRUSTED truncation cannot occur).
 # Other arch dirs on the branch are preserved; only the published <arch>/s
 # are replaced.
+# The worktree prepare + push re-runs up to 3 times (2026-12-29, with
+# per-arch build concurrency): two arch legs finishing close together can
+# race the gh-pages push (non-fast-forward rejection). The losing publish
+# re-prepares on a fresh FETCH_HEAD and re-pushes — its unit swap then
+# includes the winner's arch dir, NEVER a force push.
 WT=$(mktemp -d /tmp/ft-ghpages.XXXXXX)
-git fetch --depth=1 origin "$GH_PAGES_BRANCH" \
-  || { echo "ERROR: origin/$GH_PAGES_BRANCH missing — create the orphan branch first (with .nojekyll)"; exit 1; }
-git worktree add --detach "$WT" FETCH_HEAD \
-  || { echo "ERROR: worktree add for $GH_PAGES_BRANCH failed"; exit 1; }
-for a in $ARCHES; do
-  rm -rf "$WT/$a"
-  mkdir -p "$WT/$a"
-  cp "$FEED_SRC/$a/"*.apk "$WT/$a/"
-  cp "$FEED_SRC/$a/packages.adb" "$FEED_SRC/$a/index.json" "$WT/$a/"
+trap 'git worktree remove --force "$WT" 2>/dev/null || rm -rf "$WT"' EXIT
+PUSHED=0
+for ATTEMPT in 1 2 3; do
+  git fetch --depth=1 origin "$GH_PAGES_BRANCH" \
+    || { echo "ERROR: origin/$GH_PAGES_BRANCH missing — create the orphan branch first (with .nojekyll)"; exit 1; }
+  git worktree remove --force "$WT" 2>/dev/null || rm -rf "$WT"
+  git worktree add --detach "$WT" FETCH_HEAD \
+    || { echo "ERROR: worktree add for $GH_PAGES_BRANCH failed"; exit 1; }
+  for a in $ARCHES; do
+    rm -rf "$WT/$a"
+    mkdir -p "$WT/$a"
+    cp "$FEED_SRC/$a/"*.apk "$WT/$a/"
+    cp "$FEED_SRC/$a/packages.adb" "$FEED_SRC/$a/index.json" "$WT/$a/"
+  done
+  [ -f "$WT/.nojekyll" ] || touch "$WT/.nojekyll"
+  MSG="feed:$(for a in $ARCHES; do printf ' %s=%s' "$a" "$(python3 -c "import json; print(json.load(open('$WT/$a/index.json'))['packages'].get('wpad-openssl','?'))")"; done)"
+  git -C "$WT" add -A
+  git -C "$WT" -c user.name="${GIT_AUTHOR_NAME:-openwrt-feed-ci}" \
+    -c user.email="${GIT_AUTHOR_EMAIL:-ci@users.noreply.github.com}" \
+    commit -m "$MSG" \
+    || echo "NOTE: nothing changed on the branch (identical feed content)"
+  if git -C "$WT" push origin "HEAD:$GH_PAGES_BRANCH"; then
+    PUSHED=1
+    break
+  fi
+  echo "push attempt $ATTEMPT/3 rejected (concurrent publish won?) — re-preparing on a fresh $GH_PAGES_BRANCH head"
 done
-[ -f "$WT/.nojekyll" ] || touch "$WT/.nojekyll"
-MSG="feed:$(for a in $ARCHES; do printf ' %s=%s' "$a" "$(python3 -c "import json; print(json.load(open('$WT/$a/index.json'))['packages'].get('wpad-openssl','?'))")"; done)"
-git -C "$WT" add -A
-git -C "$WT" -c user.name="${GIT_AUTHOR_NAME:-openwrt-feed-ci}" \
-  -c user.email="${GIT_AUTHOR_EMAIL:-ci@users.noreply.github.com}" \
-  commit -m "$MSG" \
-  || echo "NOTE: nothing changed on the branch (identical feed content)"
-if ! git -C "$WT" push origin "HEAD:$GH_PAGES_BRANCH"; then
-  echo "ERROR: push to $GH_PAGES_BRANCH failed"
-  git worktree remove --force "$WT"
-  exit 1
-fi
-git worktree remove --force "$WT"
+[ "$PUSHED" = 1 ] || { echo "ERROR: push to $GH_PAGES_BRANCH failed after 3 attempts"; exit 1; }
 
 echo "== verify the live feed over HTTPS (Pages deploy can lag ~1 min; CDN ~10 min on republish) =="
 # NOTE: on a republish with identical or version-bumped content the CDN may
