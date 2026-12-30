@@ -99,14 +99,31 @@ set -e
 #   - md5sum (GNU), never the macOS md5 -q form
 BUILD_DIR="$(cd "$(dirname "$0")" && pwd)"
 NEW_RELEASE=${NEW_RELEASE:-auto}               # 'auto' or manual rN (digits, 'r' optional)
-# All external downloads use hardened curl (live lesson 2026-12-30, run
-# 52798947967: downloads.openwrt.org died once with "HTTP/2 stream 1 was not
-# closed cleanly: PROTOCOL_ERROR" and the unhardened fetch aborted the run):
-# --http1.1 sidesteps the observed h2 flake class, --retry-all-errors makes
-# --retry cover PROTOCOL_ERROR too (plain --retry does not), and every
-# bootstrapped artifact is sha256-verified anyway — corruption can never
-# pass silently.
-CURL="curl -fsSL --http1.1 --retry 5 --retry-delay 3 --retry-all-errors"
+
+# Resilient fetch (2026-12-30, live lessons runs 52798947967/52799847020:
+# downloads.openwrt.org dropped the big sha256sums mid-transfer twice from
+# runner IPs — first err 92 h2-PROTOCOL_ERROR, then err 18 with ~28MB
+# missing — and curl --retry *restarted from byte 0* each time, stalling
+# ~15 min before giving up). Instead: RESUME, don't restart — -C - picks up
+# from the partial file; --http1.1 sidesteps the h2 error class;
+# --speed-limit/--speed-time abort a stalled transfer within ~30s so the
+# next attempt comes fast; bounded attempts; every bootstrapped artifact is
+# still sha256-verified after landing, so partial data can never pass.
+fetch() {
+  local url=$1 out=$2 tries=${3:-12} n=1
+  while [ "$n" -le "$tries" ]; do
+    if curl -fsSL --http1.1 --connect-timeout 15 --speed-limit 51200 --speed-time 30 \
+         -C - "$url" -o "$out"; then
+      [ "$n" -gt 1 ] && echo "    (fetched $url after $n attempts)"
+      return 0
+    fi
+    echo "  (fetch attempt $n/$tries failed on $url — resuming from byte $( [ -f "$out" ] && stat -c %s "$out" 2>/dev/null || echo 0 ))"
+    n=$((n + 1))
+    sleep 3
+  done
+  echo "ERROR: could not fetch $url after $tries attempts"
+  return 1
+}
 
 # ---- canonical signing private key (fail closed) -------------------------------
 # ONE keypair signs every arch so the single deployed trust root (routers
@@ -226,7 +243,7 @@ head -1 "$PATCH_FILE" | grep -q "^From " || { echo "ERROR: $PATCH_FILE looks mal
 echo "=== feed-pairing guard (wpad .uc imports vs distfeed wifi-scripts window) ==="
 MAIN_TGZ_HOST="$(mktemp "${TMPDIR:-/tmp}/ft-main.tgz.XXXXXX")"
 trap 'rm -f "$MAIN_TGZ_HOST"; rm -rf "${JIDU_TMP:-/nonexistent}"' EXIT
-$CURL https://codeload.github.com/openwrt/openwrt/tar.gz/refs/heads/main -o "$MAIN_TGZ_HOST" \
+fetch https://codeload.github.com/openwrt/openwrt/tar.gz/refs/heads/main "$MAIN_TGZ_HOST" \
   || { echo "ERROR: could not fetch openwrt main tarball"; exit 1; }
 python3 "$BUILD_DIR/scripts/feed-pairing-guard.py" "$MAIN_TGZ_HOST" \
   || { echo "ERROR: feed-pairing guard FAILED — see above"; exit 1; }
@@ -269,13 +286,13 @@ if [ "$VOL_ACTION" != "keep" ]; then
   mkdir -p "$SDK_ROOT"
   SUMS=$(mktemp "${TMPDIR:-/tmp}/sdksums.XXXXXX")
   SDK_TGZ=$(mktemp "${TMPDIR:-/tmp}/sdktar.XXXXXX")
-  $CURL "$DL_BASE/sha256sums" -o "$SUMS" \
+  fetch "$DL_BASE/sha256sums" "$SUMS" \
     || { echo "ERROR: could not fetch $DL_BASE/sha256sums"; exit 1; }
   SDK_FILE=$(awk '/openwrt-sdk-.*x86_64\.tar\.zst$/ {print $2}' "$SUMS" | head -1)
   [ -n "$SDK_FILE" ] || { echo "ERROR: no SDK tarball listed in $DL_BASE/sha256sums"; rm -f "$SUMS"; exit 1; }
   SDK_WANT=$(awk -v f="$SDK_FILE" '$2==f {print $1}' "$SUMS")
   echo "downloading: $DL_BASE/$SDK_FILE"
-  curl -fL --http1.1 --retry 5 --retry-delay 3 --retry-all-errors "$DL_BASE/$SDK_FILE" -o "$SDK_TGZ" \
+  fetch "$DL_BASE/$SDK_FILE" "$SDK_TGZ" \
     || { echo "ERROR: SDK tarball download failed"; rm -f "$SUMS" "$SDK_TGZ"; exit 1; }
   SDK_GOT=$(sha256sum "$SDK_TGZ" | cut -d" " -f1)
   [ "$SDK_GOT" = "$SDK_WANT" ] \
@@ -332,8 +349,8 @@ patches-ath11k/959-wifi-ath11k-scale-dp-rings-on-low-memory-systems.patch"
   done
   JIDU_TMP=$(mktemp -d "${TMPDIR:-/tmp}/jidu.XXXXXX")
   echo "=== JIDU anchors: current upstream snapshot state ==="
-  $CURL "$DL_BASE/profiles.json" \
-    -o "$JIDU_TMP/profiles.json" || { echo "ERROR: could not fetch $SDK_TARGET profiles.json"; exit 1; }
+  fetch "$DL_BASE/profiles.json" "$JIDU_TMP/profiles.json" \
+    || { echo "ERROR: could not fetch $SDK_TARGET profiles.json"; exit 1; }
   JIDU_KMETA=$(python3 - "$JIDU_TMP/profiles.json" <<-'PYEOF'
 import json, sys
 k = json.load(open(sys.argv[1]))["linux_kernel"]
@@ -346,8 +363,8 @@ PYEOF
   [ -n "$JIDU_VERMAGIC" ] || { echo "ERROR: could not read kernel vermagic from profiles.json"; exit 1; }
   JIDU_KMODS_URL="$DL_BASE/kmods/$JIDU_KVER-$JIDU_KREL-$JIDU_VERMAGIC/packages.adb"
   JIDU_TGT_URL="$DL_BASE/packages/packages.adb"
-  $CURL "$JIDU_KMODS_URL" -o "$JIDU_TMP/kmods.adb" || { echo "ERROR: kmods index fetch failed: $JIDU_KMODS_URL"; exit 1; }
-  $CURL "$JIDU_TGT_URL" -o "$JIDU_TMP/target.adb" || { echo "ERROR: target feed index fetch failed: $JIDU_TGT_URL"; exit 1; }
+  fetch "$JIDU_KMODS_URL" "$JIDU_TMP/kmods.adb" || { echo "ERROR: kmods index fetch failed: $JIDU_KMODS_URL"; exit 1; }
+  fetch "$JIDU_TGT_URL" "$JIDU_TMP/target.adb" || { echo "ERROR: target feed index fetch failed: $JIDU_TGT_URL"; exit 1; }
   "$SDK_ROOT/staging_dir/host/bin/apk" adbdump --format json "$JIDU_TMP/kmods.adb" \
     > "$JIDU_TMP/kmods.json" 2>/dev/null || { echo "ERROR: adbdump of kmods index failed"; exit 1; }
   "$SDK_ROOT/staging_dir/host/bin/apk" adbdump --format json "$JIDU_TMP/target.adb" \
