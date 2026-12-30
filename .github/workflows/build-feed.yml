@@ -20,14 +20,16 @@ name: build-feed
 # aarch64 use once the customs merge upstream):
 #   select    — expands the arch input (incl. "all") into the build matrix.
 #   build (<arch>) — one job per arch, fail-fast: false. SDK-tree cache
-#               (actions/cache on ./sdk, key sdkvol-<arch>-<version_code> —
-#               KEY FORMAT FROZEN per user decision 2026-12-30) + ccache
-#               (./.ccache, own per-run keys with prefix fallback) →
-#               feed-pairing guard → SDK bootstrap-or-keep (snapshot stamp
-#               fail-closed) → dir-level compile with ccache → sign+index
-#               (sign-feed.sh) → feed-<arch> artifact → cache saves.
-#               `fresh: true` busts the SDK-tree cache (cold bootstrap,
-#               deletes the old key first).
+#               (actions/cache on ./sdk, key sdkvol-<arch>-<BUILD STAMP>
+#               from version.buildinfo — moves only when the target's SDK
+#               tarball actually changes; format frozen per user decision
+#               2026-12-30) + ccache (./.ccache, own per-run keys with
+#               prefix fallback) → feed-pairing guard → SDK
+#               bootstrap-or-keep (build-stamp fail-closed) → dir-level
+#               compile with ccache → sign+index (sign-feed.sh) →
+#               feed-<arch> artifact → cache saves. `fresh: true` busts
+#               the SDK-tree cache (cold bootstrap, deletes the old key
+#               first).
 #   publish   — docker-free: merges every feed-* artifact that landed into
 #               dist/, commits all arch dirs to gh-pages in ONE unit swap
 #               (with a re-prepare retry loop for the cross-arch push race),
@@ -127,22 +129,32 @@ jobs:
           [ "$(tail -c1 "$RUNNER_TEMP/ft-fix-private.pem")" = "" ] || printf '\n' >> "$RUNNER_TEMP/ft-fix-private.pem"
           chmod 600 "$RUNNER_TEMP/ft-fix-private.pem"
 
-      - name: compute the upstream snapshot + cache keys
+      - name: compute the SDK build stamp + cache keys
         id: sdkkey
         run: |
           case "$ARCH" in
             mipsel_24kc)        T=ramips/mt7621 ;;
             aarch64_cortex-a53) T=qualcommbe/ipq95xx ;;
           esac
-          VCODE=$(curl -fsSL --http1.1 --retry 5 --retry-delay 3 --retry-all-errors "https://downloads.openwrt.org/snapshots/targets/$T/profiles.json" \
-            | python3 -c 'import json,sys; print(json.load(sys.stdin)["version_code"])') \
-            || { echo "ERROR: could not fetch version_code for $T"; exit 1; }
-          [ -n "$VCODE" ] || { echo "ERROR: empty version_code"; exit 1; }
+          BL=$(mktemp)
+          # version.buildinfo (18 bytes): the per-target BUILD STAMP, written
+          # by the same buildbot run that publishes the SDK tarball — it
+          # moves exactly when the SDK actually changes (better than
+          # profiles.json version_code, which moves on every main commit
+          # even when this target hasn't rebuilt, and far smaller than the
+          # flaky ~28MB sha256sums).
+          curl -fsSL --http1.1 --connect-timeout 15 --speed-limit 51200 --speed-time 30 \
+            --retry 5 --retry-delay 3 --retry-all-errors \
+            "https://downloads.openwrt.org/snapshots/targets/$T/version.buildinfo" -o "$BL" \
+            || { echo "ERROR: could not fetch version.buildinfo for $T"; exit 1; }
+          VCODE=$(tr -d "[:space:]" < "$BL")
+          rm -f "$BL"
+          [ -n "$VCODE" ] || { echo "ERROR: empty version.buildinfo"; exit 1; }
           {
             echo "vcode=$VCODE"
             echo "sdkkey=sdkvol-$ARCH-$VCODE"
           } >> "$GITHUB_OUTPUT"
-          echo "upstream snapshot: $VCODE"
+          echo "SDK build stamp (version.buildinfo): $VCODE"
           echo "SDK-tree cache key: sdkvol-$ARCH-$VCODE (format frozen — payload only is validated)"
 
       - name: bust the SDK-tree cache (fresh run)
@@ -183,13 +195,13 @@ jobs:
           fi
           GOT=$(cat sdk/.sdk_snapshot 2>/dev/null || echo "")
           if [ "$GOT" != "${{ steps.sdkkey.outputs.vcode }}" ]; then
-            echo "cached tree snapshot '$GOT' != current '${{ steps.sdkkey.outputs.vcode }}' — discarding (SDK tarball changed)"
+            echo "cached tree build stamp '$GOT' != current '${{ steps.sdkkey.outputs.vcode }}' — discarding (version.buildinfo moved = the SDK tarball changed)"
             gh cache delete "${{ steps.sdkkey.outputs.sdkkey }}" -R "$GITHUB_REPOSITORY" || true
             rm -rf sdk/
             echo "restored=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          echo "SDK tree restored (snapshot stamp validated: $GOT)"
+          echo "SDK tree restored (build stamp validated: $GOT)"
           # re-seed the canonical pair into the restored tree: entries are
           # saved WITHOUT the private key (stripped pre-save; public repo —
           # caches are at-rest copies outside the secret store). Mirrors the
@@ -231,10 +243,12 @@ jobs:
           # authenticates the feed-pairing guard's api.github.com call —
           # runner-IP anonymous quota is exhausted by shared/NATed traffic
           GITHUB_TOKEN: ${{ github.token }}
-          # SDK_CURRENT_SNAPSHOT: the build script's keep-decision requires
-          # the tree's .sdk_snapshot stamp to equal this (fail-closed on top
-          # of the restore-time validation above); on a miss the bootstrap
-          # stamps it into the fresh tree.
+          # SDK_CURRENT_SNAPSHOT: the version.buildinfo BUILD STAMP (the
+          # value the key stamps too). The build script's keep-decision
+          # requires the tree's .sdk_snapshot stamp to equal this
+          # (fail-closed on top of the restore-time validation above); on a
+          # miss the bootstrap stamps the fresh tree with the buildinfo it
+          # fetched itself.
           SDK_CURRENT_SNAPSHOT: ${{ steps.sdkkey.outputs.vcode }}
           CCACHE_DIR: ${{ github.workspace }}/.ccache
         run: ./sdk-build-apks.sh

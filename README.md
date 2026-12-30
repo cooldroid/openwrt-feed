@@ -53,20 +53,28 @@ Three jobs per run (single *steps* inside a job cannot be re-run — jobs are th
 What is cached, and why it is two separate caches with two opposite policies:
 
 1. **SDK tree** (`sdk/` — SDK tree + feeds + `build_dir` stamps + `dl/`),
-   under key **`sdkvol-<arch>-<version_code>`**. THE KEY FORMAT IS FROZEN
-   (user decision 2026-12-30) — what the entry *contains* is validated
-   instead: a restore that yields anything other than a tree whose
-   `.sdk_snapshot` stamp equals the live upstream `version_code` is
-   discarded, AND the key is purged (`gh cache delete`) so the fresh tree is
-   immediately re-savable (Actions caches are immutable — without the purge,
-   a bad entry under a frozen key would dead-end the key). There is
-   deliberately **no prefix/age fallback**: an older snapshot is the
-   SDK-staleness class (2026-12-11 lesson — old mac80211 headers vs
-   live-main hostapd quilt patches). A miss (or purge) is the normal cold
-   bootstrap: curl the SDK tarball, sha256-verify, unpack, stamp.
+   under key **`sdkvol-<arch>-<BUILD STAMP>`**, where the build stamp is the
+   content of **`version.buildinfo`** (18 bytes, e.g. `r39914-218fac3ebf`)
+   — written by the same buildbot run that publishes the target's SDK
+   tarball, so it moves **exactly when the SDK actually changes** (unlike
+   `version_code`, which moves on every main commit even when this target
+   hasn't rebuilt). THE KEY FORMAT IS FROZEN (user decision 2026-12-30) —
+   what the entry *contains* is validated instead: a restore that yields
+   anything other than a tree whose `.sdk_snapshot` stamp equals the live
+   build stamp is discarded, AND the key is purged (`gh cache delete`) so
+   the fresh tree is immediately re-savable (Actions caches are immutable —
+   without the purge, a bad entry under a frozen key would dead-end the
+   key). There is deliberately **no prefix/age fallback**: an older build
+   stamp is the SDK-staleness class (2026-12-11 lesson — old mac80211
+   headers vs live-main hostapd quilt patches). A miss (or purge) is the
+   normal cold bootstrap: fetch `version.buildinfo` + the ~300KB directory
+   index (SDK filename) + the SDK tarball — all small/medium resume-fetches,
+   no more ~28MB `sha256sums` (which flaked from runner IPs twice;
+   integrity is covered by TLS + resume-completion + zstd frame checksum +
+   tar structure).
 2. **ccache** (`.ccache/`, `CCACHE_MAXSIZE` 2 GB), under per-run keys
-   `ccache-<arch>-<version_code>-<run_number>.<run_attempt>` **with prefix
-   restore-key fallback** (`ccache-<arch>-<vcode>-` then `ccache-<arch>-`).
+   `ccache-<arch>-<BUILD STAMP>-<run_number>.<run_attempt>` **with prefix
+   restore-key fallback** (`ccache-<arch>-<stamp>-` then `ccache-<arch>-`).
    Prefix fallback is deliberately SAFE here and banned for the SDK tree:
    ccache is content-addressed and self-validating, so stale or
    cross-snapshot content can only degrade hit-rate, never artifact
@@ -82,13 +90,13 @@ The mandatory per-run `make package/hostapd/clean` (the FT patch re-copy +
 is served from ccache; a changed patch or toolchain correctly misses and
 rebuilds for real. The build log prints ccache stats at the end.
 
-Honest hit window: `version_code` bumps with essentially any openwrt main
-commit (≈ daily), so the SDK-tree cache covers **within-day iteration** (FT
-patch sessions, re-run ladders) — while **ccache survives snapshot moves**
-as long as the toolchain doesn't (its fallback keys deliberately reach back
-past `version_code`), so even the day-after cold bootstrap skips much of the
-compile. The private signing key is never stored in any cache entry: the
-workflow strips `sdk/private-key.pem` before every save and re-seeds the
+Honest hit window: the build stamp only moves when the buildbot actually
+**republishes this target's SDK** — usually near-daily during active
+development, but NOT on every main commit, so the SDK-tree cache hits
+persist through days where main moved but the target didn't rebuild, and
+**ccache survives stamp moves** as long as the toolchain doesn't (its
+fallback keys deliberately reach back past the stamp). The private signing
+key is never stored in any cache entry: the workflow strips `sdk/private-key.pem` before every save and re-seeds the
 canonical pair into the restored tree on every hit (fresh bootstraps seed
 in-script). Watch the 10 GB repo cache limit once
 aarch64 joins (tree + ccache generations per arch); LRU eviction absorbs it.

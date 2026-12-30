@@ -249,16 +249,31 @@ python3 "$BUILD_DIR/scripts/feed-pairing-guard.py" "$MAIN_TGZ_HOST" \
   || { echo "ERROR: feed-pairing guard FAILED — see above"; exit 1; }
 
 
-# ---- Step 0: SDK tree bootstrap (docker-free 2026-12-30) -----------------------
-# The SDK comes straight from downloads.openwrt.org: sha256sums lists the
-# per-target SDK tarball (openwrt-sdk-...x86_64.tar.zst — host part x86_64,
-# target arch in the prefix); verify + unpack into ./sdk/. The tree carries
-# the .sdk_snapshot stamp = the live version_code at bootstrap time; a
-# restored tree whose stamp does not match the CURRENT version_code is
-# discarded (the workflow already validated this, and the check below is
-# the belt-and-suspenders for manual runs). This replaces the old docker
-# bootstrapper image + volume (no image id involved anymore — the snapshot
-# stamp alone pins the toolchain, headers and feeds).
+# ---- Step 0: SDK tree bootstrap (docker-free 2026-12-30; buildinfo-stamped) ----
+# The SDK comes straight from downloads.openwrt.org, three small fetches:
+#   1. version.buildinfo (18 BYTES) — the per-target BUILD STAMP, written by
+#      the same buildbot run that publishes the SDK tarball, so it moves
+#      exactly when the SDK actually changes — unlike profiles.json
+#      version_code, which moves with every main commit even when this
+#      target hasn't rebuilt (user insight 2026-12-30; also replaces the
+#      flaky ~28MB sha256sums fetch that died from runner IPs twice).
+#   2. the target dir index (~300KB) — grep out the SDK tarball filename
+#      (openwrt-sdk-<target>_gcc-X.Y.Z_musl.Linux-x86_64.tar.zst; the gcc
+#      version changes with toolchain bumps, so the name is NOT derivable,
+#      but the grep is).
+#   3. the SDK tarball itself.
+# Integrity WITHOUT sha256sums (why this is sufficient): transport is TLS;
+# fetch() only returns success when the server's full Content-Length/Range
+# answer arrived (resume completes the exact remaining bytes); zstd verifies
+# the frame checksum on decompression; and tar reads the archive to its
+# structured end. Corruption cannot pass silently — the 28MB checksum file
+# added nothing but the flake.
+# The tree carries the .sdk_snapshot stamp = the version.buildinfo value; a
+# restored tree whose stamp does not match the CURRENT build stamp is
+# discarded (the workflow validates this at restore time; the check below is
+# the belt-and-suspenders for manual runs). The stamp alone pins the
+# toolchain, headers and feeds — the old docker bootstrapper image + volume
+# are gone.
 # Runner prep: ccache is not stock on ubuntu-latest; zstd for the SDK
 # tarball (usually present — quick install if not). build-essential, git,
 # python3 ship with the runner image.
@@ -274,40 +289,40 @@ if [ ! -f "$SDK_ROOT/rules.mk" ]; then
   echo "SDK tree not present in ./sdk — will bootstrap (fresh checkout: normal; or workflow cache miss)"
   VOL_ACTION=bootstrap
 elif [ -n "${SDK_CURRENT_SNAPSHOT:-}" ] && [ "$SDK_VOL_SNAP" != "$SDK_CURRENT_SNAPSHOT" ]; then
-  echo "SDK tree snapshot stamp ($SDK_VOL_SNAP) != current upstream snapshot ($SDK_CURRENT_SNAPSHOT) — will re-bootstrap"
+  echo "SDK tree build stamp ($SDK_VOL_SNAP) != current upstream build stamp ($SDK_CURRENT_SNAPSHOT from version.buildinfo) — will re-bootstrap"
   VOL_ACTION=refresh
 else
-  echo "SDK tree current — keeping (snapshot stamp: $SDK_VOL_SNAP)"
+  echo "SDK tree current — keeping (build stamp: $SDK_VOL_SNAP)"
   VOL_ACTION=keep
 fi
 if [ "$VOL_ACTION" != "keep" ]; then
-  echo "=== BOOTSTRAPPING SDK tree (fetch + verify + unpack current $SDK_TARGET snapshot SDK) ==="
+  echo "=== BOOTSTRAPPING SDK tree (fetch + unpack current $SDK_TARGET snapshot SDK) ==="
   rm -rf "$SDK_ROOT"
   mkdir -p "$SDK_ROOT"
-  SUMS=$(mktemp "${TMPDIR:-/tmp}/sdksums.XXXXXX")
+  BL=$(mktemp "${TMPDIR:-/tmp}/sdkbuildinfo.XXXXXX")
+  IDX=$(mktemp "${TMPDIR:-/tmp}/sdkindex.XXXXXX")
   SDK_TGZ=$(mktemp "${TMPDIR:-/tmp}/sdktar.XXXXXX")
-  fetch "$DL_BASE/sha256sums" "$SUMS" \
-    || { echo "ERROR: could not fetch $DL_BASE/sha256sums"; exit 1; }
-  SDK_FILE=$(awk '/openwrt-sdk-.*x86_64\.tar\.zst$/ {print $2}' "$SUMS" | head -1)
-  [ -n "$SDK_FILE" ] || { echo "ERROR: no SDK tarball listed in $DL_BASE/sha256sums"; rm -f "$SUMS"; exit 1; }
-  SDK_WANT=$(awk -v f="$SDK_FILE" '$2==f {print $1}' "$SUMS")
+  fetch "$DL_BASE/version.buildinfo" "$BL" \
+    || { echo "ERROR: could not fetch $DL_BASE/version.buildinfo"; exit 1; }
+  SDK_STAMP=$(tr -d "[:space:]" < "$BL")
+  [ -n "$SDK_STAMP" ] || { echo "ERROR: empty version.buildinfo"; rm -f "$BL" "$IDX"; exit 1; }
+  echo "SDK build stamp (version.buildinfo): $SDK_STAMP"
+  fetch "$DL_BASE/" "$IDX" \
+    || { echo "ERROR: could not fetch $DL_BASE directory index"; exit 1; }
+  SDK_FILE=$(grep -oE 'openwrt-sdk-[^"<> ]*x86_64\.tar\.zst' "$IDX" | head -1)
+  [ -n "$SDK_FILE" ] || { echo "ERROR: no SDK tarball in the $DL_BASE index"; rm -f "$BL" "$IDX"; exit 1; }
   echo "downloading: $DL_BASE/$SDK_FILE"
   fetch "$DL_BASE/$SDK_FILE" "$SDK_TGZ" \
-    || { echo "ERROR: SDK tarball download failed"; rm -f "$SUMS" "$SDK_TGZ"; exit 1; }
-  SDK_GOT=$(sha256sum "$SDK_TGZ" | cut -d" " -f1)
-  [ "$SDK_GOT" = "$SDK_WANT" ] \
-    || { echo "ERROR: SDK tarball sha256 mismatch (want $SDK_WANT, got $SDK_GOT)"; rm -f "$SUMS" "$SDK_TGZ"; exit 1; }
+    || { echo "ERROR: SDK tarball download failed"; rm -f "$BL" "$IDX" "$SDK_TGZ"; exit 1; }
   tar -I zstd -xf "$SDK_TGZ" -C "$SDK_ROOT" --strip-components=1 \
-    || { echo "ERROR: SDK tarball unpack failed"; rm -f "$SUMS" "$SDK_TGZ"; exit 1; }
-  rm -f "$SUMS" "$SDK_TGZ"   # post-verify cleanup (the old setup.sh "removed
-                             # 'sha256sums…'" lines did exactly this)
+    || { echo "ERROR: SDK tarball unpack failed (fetch completed but the archive is corrupt — this is what the tar/zstd integrity layers catch)"; rm -f "$BL" "$IDX" "$SDK_TGZ"; exit 1; }
+  rm -f "$BL" "$IDX" "$SDK_TGZ"
   [ -f "$SDK_ROOT/rules.mk" ] || { echo "ERROR: unpacked tree has no rules.mk"; exit 1; }
-  # snapshot stamp (cache id, 2026-12-29): the workflow keys the SDK-tree
-  # cache on the upstream snapshot version_code and validates restored trees
-  # against this stamp — written here so a bootstrapped tree can be cached
-  # and later verified. SDK_CURRENT_SNAPSHOT is set by the workflow (curl of
-  # profiles.json); manual runs fall back to the tarball's own snapshot date.
-  printf "%s" "${SDK_CURRENT_SNAPSHOT:-unknown-at-bootstrap}" > "$SDK_ROOT/.sdk_snapshot"
+  # build stamp (cache id): the tree IS this SDK build — version.buildinfo
+  # content verbatim. The workflow keys the SDK-tree cache on this stamp and
+  # validates restored trees against the CURRENT upstream buildinfo; the
+  # script-side keep-decision re-checks via SDK_CURRENT_SNAPSHOT.
+  printf "%s" "$SDK_STAMP" > "$SDK_ROOT/.sdk_snapshot"
   # KEY UNIFICATION (2026-12-25): every fresh SDK bootstrap generates its OWN
   # signing keypair internally (proven live: UNTRUSTED apks from a per-volume
   # key), so every bootstrap is overwritten with the CANONICAL pair (public
