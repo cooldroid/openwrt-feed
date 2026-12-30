@@ -35,7 +35,7 @@
 #
 # Env:
 #   ARCH                     mipsel_24kc | aarch64_cortex-a53
-#   SDK_CACHE_ARCHIVE        workspace path of the tgz (default cache/sdkvol.tgz)
+#   SDK_CACHE_ARCHIVE        workspace path of the tar (default cache/sdkvol.tar)
 #   FT_FIX_PRIVATE_KEY_FILE  private key (restore re-seeding; CI: the staged secret)
 #   SDK_EXPECT_SNAPSHOT      expected upstream version_code (restore validation)
 #   GITHUB_OUTPUT            if set (Actions), mode restore writes restored=true/false
@@ -53,7 +53,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 PUBKEY="$ROOT/keys/ft-fix-public.pem"
 ARCH=${ARCH:-mipsel_24kc}
-SDK_CACHE_ARCHIVE=${SDK_CACHE_ARCHIVE:-$ROOT/cache/sdkvol.tgz}
+SDK_CACHE_ARCHIVE=${SDK_CACHE_ARCHIVE:-$ROOT/cache/sdkvol.tar}
 
 case "$ARCH" in
   # keep in sync with sdk-build-apks.sh
@@ -73,18 +73,17 @@ out() {
 }
 
 if [ "$mode" = key ]; then
-  docker pull -q "$SDK_IMAGE" || { echo "ERROR: docker pull failed for $SDK_IMAGE"; exit 1; }
-  IMGID=$(docker image inspect -f '{{.Id}}' "$SDK_IMAGE")
   # upstream snapshot ground truth: profiles.json version_code moves with ANY
-  # openwrt main commit — this is what keeps the cache key honesty-tight
+  # openwrt main commit — this is what keeps the cache key honesty-tight.
+  # No docker pull here: image id is NOT in the key, so we defer the single
+  # pull to restore (cache hit) or sdk-build-apks.sh (cache miss).
   VCODE=$(curl -fsSL "https://downloads.openwrt.org/snapshots/targets/$SDK_TARGET/profiles.json" \
     | python3 -c 'import json,sys; print(json.load(sys.stdin)["version_code"])') \
     || { echo "ERROR: could not fetch/parse profiles.json for $SDK_TARGET"; exit 1; }
-  # image id is echoed for the log only — deliberately NOT in the key (see
-  # the cache-policy block above)
-  echo "image-id: $IMGID"
   echo "snapshot: $VCODE"
-  echo "key: sdkvol-$ARCH-$VCODE"
+  # v2: uncompressed .tar archive (actions/cache@v4 zstd-compresses once;
+  # distinct prefix prevents hitting legacy sdkvol-*.tgz entries)
+  echo "key: sdkvol-v2-$ARCH-$VCODE"
   exit 0
 fi
 
@@ -97,20 +96,21 @@ OUTNAME="$(basename "$SDK_CACHE_ARCHIVE")"
 
 if [ "$mode" = save ]; then
   [ -f "$PUBKEY" ] || { echo "ERROR: $PUBKEY missing"; exit 1; }
-  docker run --rm -v $SDK_VOLUME:/sdk:ro alpine test -f /sdk/rules.mk 2>/dev/null \
-    || { echo "ERROR: $SDK_VOLUME is not a bootstrapped SDK volume — refusing to cache"; exit 1; }
-  echo "packing SDK volume $SDK_VOLUME -> $SDK_CACHE_ARCHIVE"
-  # prune regenerable build temp dirs (re-created on demand); keep bin/ (apk
-  # restaging is incremental) and dl/ (warm source tarballs)
-  docker run --rm -v $SDK_VOLUME:/sdk alpine \
-    sh -c 'rm -rf /sdk/build_dir/*/tmp /sdk/tmp /sdk/logs 2>/dev/null || true'
+  echo "packing SDK volume $SDK_VOLUME -> $SDK_CACHE_ARCHIVE (uncompressed tar; actions/cache handles zstd)"
   mkdir -p "$OUTDIR"
   rm -f "$SDK_CACHE_ARCHIVE.part" "$SDK_CACHE_ARCHIVE"
-  # gzip -1: save-window time matters more than size (10GB repo cache limit +
-  # LRU eviction absorb size). .part + rename: a failed/interrupted pack must
-  # never leave a plausible-looking archive for the next restore.
-  if ! docker run --rm -v $SDK_VOLUME:/sdk:ro -v "$OUTDIR":/out -e OUT="$OUTNAME" alpine \
-      sh -c 'cd /sdk && tar -c --exclude=./private-key.pem -f - . | gzip -1 > "/out/$OUT.part" && mv "/out/$OUT.part" "/out/$OUT"'; then
+  # Single container using $SDK_IMAGE (avoids pulling alpine): validate, prune
+  # regenerable build temp dirs (keep bin/ and dl/), then pack uncompressed tar
+  # (.part + rename so an interrupted pack never leaves a bogus archive).
+  # actions/cache/save@v4 wraps the archive in multi-threaded zstd, avoiding
+  # the old single-threaded gzip -1 + zstd double compression (~2 min on save).
+  if ! docker run --rm --user root --entrypoint bash \
+      -v "$SDK_VOLUME":/sdk -v "$OUTDIR":/out -e OUT="$OUTNAME" "$SDK_IMAGE" -ec '
+        test -f /sdk/rules.mk || { echo "ERROR: SDK volume is not bootstrapped — refusing to cache"; exit 1; }
+        rm -rf /sdk/build_dir/*/tmp /sdk/tmp /sdk/logs 2>/dev/null || true
+        cd /sdk && tar --warning=no-file-ignored -cf "/out/$OUT.part" --exclude=./private-key.pem .
+        mv "/out/$OUT.part" "/out/$OUT"
+      '; then
     rm -f "$SDK_CACHE_ARCHIVE.part"
     { echo "ERROR: volume pack failed"; exit 1; }
   fi
@@ -126,30 +126,34 @@ if [ ! -s "$SDK_CACHE_ARCHIVE" ]; then
   out "restored=false"
   exit 0
 fi
-echo "unpacking $SDK_CACHE_ARCHIVE into $SDK_VOLUME"
-docker volume rm -f $SDK_VOLUME >/dev/null 2>&1 || true
-docker volume create $SDK_VOLUME >/dev/null
-docker run --rm -v $SDK_VOLUME:/sdk -v "$OUTDIR":/src:ro -e IN="$OUTNAME" alpine \
-  sh -c 'tar -xzf "/src/$IN" -C /sdk' || restored=false
+# Single pull on cache hit (workflow passes SDK_SKIP_PULL=1 to sdk-build-apks.sh)
+echo "pulling SDK image: $SDK_IMAGE"
+docker pull -q "$SDK_IMAGE" || { echo "ERROR: docker pull failed for $SDK_IMAGE"; exit 1; }
 
-# validation (fail closed): bootstrapped SDK + snapshot stamp. The image id
-# is deliberately NOT validated against the live image: the volume may well
-# have been bootstrapped by a slightly older bootstrapper image (rebuilt
-# mid-snapshot), which is fine — the snapshot stamp pins the volume's
-# contents. A corrupted or mislabeled archive wipes into an empty volume
-# (cold bootstrap), never a stale build. Note the tgz ALSO cannot contain
-# the private key (stripped at save); seeding below restores it explicitly.
-if [ "$restored" = true ]; then
-  docker run --rm -v $SDK_VOLUME:/sdk:ro alpine test -f /sdk/rules.mk 2>/dev/null || restored=false
-fi
+echo "unpacking $SDK_CACHE_ARCHIVE into $SDK_VOLUME"
+docker volume rm -f "$SDK_VOLUME" >/dev/null 2>&1 || true
+docker volume create "$SDK_VOLUME" >/dev/null
+
+# Unpack + validate (fail closed) in a single $SDK_IMAGE container (avoids
+# pulling alpine and spawning 4 separate containers). The image id is
+# deliberately NOT validated against the live image: the snapshot stamp pins
+# the volume's contents. A corrupted or mislabeled archive wipes into an empty
+# volume (cold bootstrap), never a stale build.
+GOT=$(docker run --rm --user root --entrypoint bash \
+  -v "$SDK_VOLUME":/sdk -v "$OUTDIR":/src:ro \
+  -e IN="$OUTNAME" "$SDK_IMAGE" -ec '
+    tar -xf "/src/$IN" -C /sdk
+    test -f /sdk/rules.mk
+    cat /sdk/.sdk_snapshot 2>/dev/null || true
+  ') || restored=false
+
 if [ "$restored" = true ] && [ -n "${SDK_EXPECT_SNAPSHOT:-}" ]; then
-  GOT=$(docker run --rm -v $SDK_VOLUME:/sdk:ro alpine cat /sdk/.sdk_snapshot 2>/dev/null || echo "")
   [ "$GOT" = "$SDK_EXPECT_SNAPSHOT" ] \
     || { echo "cache snapshot stamp mismatch: archive has '$GOT', expected '$SDK_EXPECT_SNAPSHOT'"; restored=false; }
 fi
 
 if [ "$restored" != true ]; then
-  docker volume rm -f $SDK_VOLUME >/dev/null 2>&1 || true
+  docker volume rm -f "$SDK_VOLUME" >/dev/null 2>&1 || true
   echo "cache INVALID — wiped; the build script will cold-bootstrap"
   echo "(if this key keeps failing: re-dispatch with fresh=true to delete + rebuild it)"
   out "restored=false"
@@ -165,8 +169,8 @@ if [ -z "${FT_FIX_PRIVATE_KEY_FILE:-}" ] || [ ! -s "$FT_FIX_PRIVATE_KEY_FILE" ];
   exit 1
 fi
 docker run --rm --user root --entrypoint bash \
-  -v $SDK_VOLUME:/vol -v "$ROOT":/cust:ro -v "$FT_FIX_PRIVATE_KEY_FILE":/priv.pem:ro \
-  $SDK_IMAGE \
+  -v "$SDK_VOLUME":/vol -v "$ROOT":/cust:ro -v "$FT_FIX_PRIVATE_KEY_FILE":/priv.pem:ro \
+  "$SDK_IMAGE" \
   -c 'cp /priv.pem /vol/private-key.pem; cp -a /cust/keys/ft-fix-public.pem /vol/public-key.pem; chown 1000:1000 /vol/private-key.pem /vol/public-key.pem' \
   || { echo "ERROR: key re-seed of restored volume failed"; exit 1; }
 

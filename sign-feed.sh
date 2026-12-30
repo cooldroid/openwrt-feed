@@ -98,7 +98,7 @@ echo "== verify SDK public key against the canonical keyring =="
 # the volume was bootstrapped without the canonical seed and its apks would
 # fail trust on routers + ASU (UNTRUSTED — proven live 2026-12-25, aarch64).
 VOL_PUB_TMP=$(mktemp "${TMPDIR:-/tmp}/ft-pub.XXXXXX")
-docker run --rm -v "$SDK_VOLUME":/builder:ro alpine cat /builder/public-key.pem > "$VOL_PUB_TMP"
+docker run --rm --entrypoint cat -v "$SDK_VOLUME":/builder:ro "$SDK_IMAGE" /builder/public-key.pem > "$VOL_PUB_TMP"
 cmp -s "$VOL_PUB_TMP" "$KEYS_DIR/ft-fix-public.pem" \
   || { echo "ERROR: SDK volume public key DRIFTED from keys/ft-fix-public.pem — re-run sdk-build-apks.sh (its seed step fixes the volume)"; rm -f "$VOL_PUB_TMP"; exit 1; }
 rm -f "$VOL_PUB_TMP"

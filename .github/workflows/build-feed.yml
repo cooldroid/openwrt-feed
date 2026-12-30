@@ -14,9 +14,9 @@ name: build-feed
 #
 # Structure (split 2026-12-29 for per-arch re-runs, ready for JIDU6811
 # aarch64 use once the customs merge upstream):
-#   select    — expands the arch input (incl. "all") into the build matrix.
-#   build (<arch>) — one job per arch, fail-fast: false (a failing arch never
-#               cancels the other). SDK volume cache (key = arch + upstream
+#   build (<arch>) — one job per arch (matrix expanded inline from inputs.arch),
+#               fail-fast: false (a failing arch never cancels the other).
+#               SDK volume cache (key = arch + upstream
 #               snapshot version_code — sdk-volume-cache.sh): a hit makes
 #               the run WARM (only hostapd cleans +
 #               recompiles; the mac80211 backport sweep + openssl stamps stay
@@ -66,30 +66,14 @@ concurrency:
   cancel-in-progress: false # never kill an in-flight build/publish
 
 jobs:
-  select:
-    # expands the arch input (incl. "all") into the build matrix
-    runs-on: ubuntu-latest
-    outputs:
-      arches: ${{ steps.set.outputs.arches }}
-    steps:
-      - name: expand the arch input into a matrix
-        id: set
-        run: |
-          case "${{ inputs.arch }}" in
-            all) echo 'arches=["mipsel_24kc","aarch64_cortex-a53"]' >> "$GITHUB_OUTPUT" ;;
-            mipsel_24kc|aarch64_cortex-a53) echo "arches=[\"${{ inputs.arch }}\"]" >> "$GITHUB_OUTPUT" ;;
-            *) echo "::error::unsupported arch input '${{ inputs.arch }}'"; exit 1 ;;
-          esac
-
   build:
-    needs: select
     name: build (${{ matrix.arch }})
     runs-on: ubuntu-latest
     timeout-minutes: 150
     strategy:
       fail-fast: false # one arch failing must not cancel the other
       matrix:
-        arch: ${{ fromJSON(needs.select.outputs.arches) }}
+        arch: ${{ fromJSON(inputs.arch == 'all' && '["mipsel_24kc","aarch64_cortex-a53"]' || format('["{0}"]', inputs.arch)) }}
     env:
       ARCH: ${{ matrix.arch }}
     steps:
@@ -133,7 +117,9 @@ jobs:
         if: ${{ inputs.fresh != true }}
         uses: actions/cache/restore@v4
         with:
-          path: cache/sdkvol.tgz
+          # Uncompressed tar: actions/cache@v4 compresses with multi-threaded
+          # zstd automatically (avoids double gzip -1 + zstd compression).
+          path: cache/sdkvol.tar
           key: ${{ steps.sdkkey.outputs.key }}
           # NO restore-keys prefix/age fallback on purpose: any older
           # snapshot = the SDK-staleness class (2026-12-11). A miss is
@@ -144,7 +130,7 @@ jobs:
         if: ${{ steps.volcache.outputs.cache-hit == 'true' }}
         env:
           FT_FIX_PRIVATE_KEY_FILE: ${{ runner.temp }}/ft-fix-private.pem
-          SDK_CACHE_ARCHIVE: cache/sdkvol.tgz
+          SDK_CACHE_ARCHIVE: cache/sdkvol.tar
           # snapshot stamp only — the image id is deliberately not validated
           # (may legitimately differ: bootstrapper image rebuilt mid-snapshot)
           SDK_EXPECT_SNAPSHOT: ${{ steps.sdkkey.outputs.vcode }}
@@ -164,6 +150,8 @@ jobs:
           # to equal this (fail-closed on top of restore-time validation);
           # on a miss the bootstrap stamps it into the volume.
           SDK_CURRENT_SNAPSHOT: ${{ steps.sdkkey.outputs.vcode }}
+          # restore already pulled $SDK_IMAGE on a cache hit
+          SDK_SKIP_PULL: ${{ steps.volcache.outputs.cache-hit == 'true' && '1' || '' }}
         run: ./sdk-build-apks.sh
 
       - name: sign + index the feed (this run's SDK volume)
@@ -183,14 +171,14 @@ jobs:
       - name: pack the SDK volume for the cache (warm-build id)
         if: ${{ success() && steps.volmat.outputs.restored != 'true' }}
         env:
-          SDK_CACHE_ARCHIVE: cache/sdkvol.tgz
+          SDK_CACHE_ARCHIVE: cache/sdkvol.tar
         run: ./sdk-volume-cache.sh save
 
       - name: save the SDK volume cache
         if: ${{ success() && steps.volmat.outputs.restored != 'true' }}
         uses: actions/cache/save@v4
         with:
-          path: cache/sdkvol.tgz
+          path: cache/sdkvol.tar
           key: ${{ steps.sdkkey.outputs.key }}
           # A cache-hit run does NOT re-save: the key is immutable, so the
           # volume's growth since restore (new FT patch content, rebuilt

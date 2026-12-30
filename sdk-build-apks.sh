@@ -212,12 +212,21 @@ python3 "$BUILD_DIR/scripts/feed-pairing-guard.py" "$MAIN_TGZ_HOST" \
 # workflow restored the Actions-cache volume (sdk-volume-cache.sh) — the
 # decision logic below never keeps a volume whose image + snapshot stamps do
 # not match the current ones (fail closed: cache miss = cold bootstrap).
-echo "=== pulling latest SDK image: $SDK_IMAGE ==="
-docker pull -q $SDK_IMAGE || echo "WARNING: docker pull failed — using local image"
-SDK_IMAGE_ID=$(docker image inspect -f '{{.Id}}' $SDK_IMAGE 2>/dev/null || echo "")
-SDK_INITED=$(docker run --rm -v $SDK_VOLUME:/sdk:ro alpine sh -c 'test -f /sdk/rules.mk && echo yes || echo no' 2>/dev/null)
-SDK_VOL_IMAGE_ID=$(docker run --rm -v $SDK_VOLUME:/sdk:ro alpine cat /sdk/.build_image_id 2>/dev/null || echo "")
-SDK_VOL_SNAP=$(docker run --rm -v $SDK_VOLUME:/sdk:ro alpine cat /sdk/.sdk_snapshot 2>/dev/null || echo "")
+if [ "${SDK_SKIP_PULL:-0}" = 1 ]; then
+  echo "=== skipping docker pull (SDK_SKIP_PULL=1; image already pulled by cache restore) ==="
+else
+  echo "=== pulling latest SDK image: $SDK_IMAGE ==="
+  docker pull -q "$SDK_IMAGE" || echo "WARNING: docker pull failed — using local image"
+fi
+SDK_IMAGE_ID=$(docker image inspect -f '{{.Id}}' "$SDK_IMAGE" 2>/dev/null || echo "")
+SDK_META=$(docker run --rm --user root --entrypoint bash -v "$SDK_VOLUME":/sdk:ro "$SDK_IMAGE" -c '
+  if [ -f /sdk/rules.mk ]; then echo yes; else echo no; fi
+  tr -d "\r\n" < /sdk/.build_image_id 2>/dev/null || true; echo
+  tr -d "\r\n" < /sdk/.sdk_snapshot 2>/dev/null || true; echo
+' 2>/dev/null || printf 'no\n\n\n')
+SDK_INITED=$(printf '%s\n' "$SDK_META" | sed -n '1p')
+SDK_VOL_IMAGE_ID=$(printf '%s\n' "$SDK_META" | sed -n '2p')
+SDK_VOL_SNAP=$(printf '%s\n' "$SDK_META" | sed -n '3p')
 # Decision precedence (2026-12-29, same-day revision): the .sdk_snapshot
 # stamp is AUTHORITATIVE on CI (SDK_CURRENT_SNAPSHOT set) — it pins
 # everything that is IN the volume (SDK tree, headers, build stamps follow
@@ -289,8 +298,8 @@ if [ "$VOL_ACTION" != "keep" ]; then
   # verified. CI only — unset on local Mac runs (image-digest logic alone
   # applies there, as before).
   if [ -n "${SDK_CURRENT_SNAPSHOT:-}" ]; then
-    docker run --rm -e SNAP="$SDK_CURRENT_SNAPSHOT" -v $SDK_VOLUME:/b alpine \
-      sh -c 'printf "%s" "$SNAP" > /b/.sdk_snapshot'
+    docker run --rm --user root --entrypoint bash -e SNAP="$SDK_CURRENT_SNAPSHOT" -v "$SDK_VOLUME":/b "$SDK_IMAGE" \
+      -c 'printf "%s" "$SNAP" > /b/.sdk_snapshot'
   fi
   echo "=== SDK volume refreshed (current snapshot SDK in place) ==="
 fi
@@ -347,12 +356,12 @@ PYEOF
   JIDU_TGT_URL="https://downloads.openwrt.org/snapshots/targets/qualcommbe/ipq95xx/packages/packages.adb"
   curl -fsSL "$JIDU_KMODS_URL" -o "$JIDU_DOCKER_TMP/kmods.adb" || { echo "ERROR: kmods index fetch failed: $JIDU_KMODS_URL"; exit 1; }
   curl -fsSL "$JIDU_TGT_URL" -o "$JIDU_DOCKER_TMP/target.adb" || { echo "ERROR: target feed index fetch failed"; exit 1; }
-  docker run --rm -v $SDK_VOLUME:/builder:ro -v "$JIDU_DOCKER_TMP":/anchors:ro \
-    $SDK_IMAGE /builder/staging_dir/host/bin/apk adbdump --format json /anchors/kmods.adb \
-    > "$JIDU_DOCKER_TMP/kmods.json" 2>/dev/null || { echo "ERROR: adbdump of kmods index failed"; exit 1; }
-  docker run --rm -v $SDK_VOLUME:/builder:ro -v "$JIDU_DOCKER_TMP":/anchors:ro \
-    $SDK_IMAGE /builder/staging_dir/host/bin/apk adbdump --format json /anchors/target.adb \
-    > "$JIDU_DOCKER_TMP/target.json" 2>/dev/null || { echo "ERROR: adbdump of target index failed"; exit 1; }
+  docker run --rm --user root --entrypoint bash \
+    -v "$SDK_VOLUME":/builder:ro -v "$JIDU_DOCKER_TMP":/anchors \
+    "$SDK_IMAGE" -ec '
+      /builder/staging_dir/host/bin/apk adbdump --format json /anchors/kmods.adb > /anchors/kmods.json 2>/dev/null
+      /builder/staging_dir/host/bin/apk adbdump --format json /anchors/target.adb > /anchors/target.json 2>/dev/null
+    ' || { echo "ERROR: adbdump of kmods/target index failed"; exit 1; }
   JIDU_ANCHORS=$(python3 - "$JIDU_DOCKER_TMP/kmods.json" "$JIDU_DOCKER_TMP/target.json" "$JIDU_KMODS" <<'PYEOF'
 import json, sys
 kmods, tgt, family = sys.argv[1], sys.argv[2], sys.argv[3].split()
@@ -400,16 +409,20 @@ fi
 # Permission denied" ~40 min into a build), and (b) the volume public key
 # equals the canonical public key (drift = apks signed with a per-volume
 # keypair = UNTRUSTED on routers + ASU).
-docker run --rm --user 1000:1000 -v $SDK_VOLUME:/vol:ro alpine \
-  sh -c 'cat /vol/private-key.pem > /dev/null' \
-  || { echo "ERROR: key check: buildbot (uid 1000) cannot read the volume private-key.pem — fix perms"; exit 1; }
-docker run --rm -v $SDK_VOLUME:/vol:ro alpine sh -c 'md5sum /vol/public-key.pem' | grep -q "$(md5sum "$BUILD_DIR/keys/ft-fix-public.pem" | cut -d" " -f1)" \
+VOL_PUB_LINE=$(docker run --rm --user 1000:1000 --entrypoint bash -v "$SDK_VOLUME":/vol:ro "$SDK_IMAGE" -ec '
+  cat /vol/private-key.pem > /dev/null
+  md5sum /vol/public-key.pem
+') \
+  || { echo "ERROR: key check: buildbot (uid 1000) cannot read the volume private-key.pem or public-key.pem — fix perms"; exit 1; }
+VOL_PUB_MD5=$(printf '%s\n' "$VOL_PUB_LINE" | cut -d" " -f1)
+[ -n "$VOL_PUB_MD5" ] && [ "$VOL_PUB_MD5" = "$(md5sum "$BUILD_DIR/keys/ft-fix-public.pem" | cut -d" " -f1)" ] \
   || { echo "ERROR: key check failed (volume public key != keys/ft-fix-public.pem)"; exit 1; }
 echo "signing keys verified: buildbot-readable, volume public key == keys/ft-fix-public.pem"
 
 echo "=== building FT apks (release: $NEW_RELEASE) in SDK volume ==="
 docker run --rm \
   -e NEW_RELEASE=$NEW_RELEASE \
+  -e VOL_ACTION=$VOL_ACTION \
   -e PATCH_NAME=$(basename "$PATCH_FILE") \
   -e JIDU_STAGE=$JIDU_STAGE \
   -e "JIDU_KMODS=$JIDU_KMODS" \
@@ -455,15 +468,26 @@ sanitize() {
       git -C "$root" clean -fdq package/kernel/mac80211 package/firmware/ipq-wifi 2>/dev/null || true
     fi
   fi
-  # main-overlay replaced these whole dirs (all files untracked after rm -rf
-  # + extract); remove leftovers git may not track, so feeds install is clean
-  rm -rf "$root"/package/network/config/wifi-scripts 2>/dev/null || true
 }
 
 sanitize
-echo "--- feeds update (fetches current upstream hostapd tree) ---"
-./scripts/feeds update -a 2>&1 | tail -2
-./scripts/feeds install -a 2>&1 | tail -2
+# Only the base feed carries hostapd, mac80211, ipq-wifi, and their deps.
+# On a warm cache hit (VOL_ACTION=keep) with base already installed, skip
+# feeds update/install altogether — hostapd is overwritten from /main.tgz
+# below, and mac80211/ipq-wifi must remain pinned to the snapshot commit.
+NEED_FEEDS=1
+if [ "${VOL_ACTION:-}" = keep ] && [ -e package/feeds/base/hostapd ]; then
+  if [ "${JIDU_STAGE:-0}" != 1 ] || { [ -e package/feeds/base/mac80211 ] && [ -e package/feeds/base/ipq-wifi ]; }; then
+    NEED_FEEDS=0
+  fi
+fi
+if [ "$NEED_FEEDS" = 1 ]; then
+  echo "--- feeds update + install (base feed only) ---"
+  ./scripts/feeds update base 2>&1 | tail -2
+  ./scripts/feeds install -a -p base 2>&1 | tail -2
+else
+  echo "--- feeds update skipped (warm volume already has base feed installed) ---"
+fi
 
 HOSTAPD_DIR=$(find_hostapd)
 [ -n "$HOSTAPD_DIR" ] && [ -d "$(dirname "$HOSTAPD_DIR")" ] || { echo "ERROR: hostapd feed dir not found"; exit 1; }
@@ -620,25 +644,54 @@ fi
 # re-enables hostapd-common. Collected output is UNCHANGED; only the sibling
 # sweep disappears (with 2 packages left, toplevel -j can also overlap
 # hostapd-common + wpad-openssl instead of queueing 20 serial compiles).
-sed -i -E "s/^(CONFIG_PACKAGE_(hostapd|wpa-supplicant|wpad)[a-z0-9_-]*)=(y|m)/# \1 is not set/" .config
+sed -i -E "s/^(CONFIG_PACKAGE_(hostapd|wpa-supplicant|wpad|wpa-cli|eapol-test)[a-z0-9_-]*)=(y|m)/# \1 is not set/" .config
+for p in hostapd-utils wpa-cli eapol-test eapol-test-openssl eapol-test-wolfssl eapol-test-mbedtls; do
+  grep -q "^# CONFIG_PACKAGE_${p} is not set" .config || echo "# CONFIG_PACKAGE_${p} is not set" >> .config
+done
+# JIDU trim (aarch64): drop smallbuffers (ath10k-only second mac80211 backport
+# build), virtual hwsim, and the five non-6811 ipq-wifi board packages.
+if [ "${JIDU_STAGE:-0}" = 1 ]; then
+  for p in kmod-ath10k-smallbuffers kmod-mac80211-hwsim \
+           ipq-wifi-jiorouter_ax6000-jidu6111 ipq-wifi-jiorouter_ax6000-jidu6411 \
+           ipq-wifi-jiorouter_ax6000-jidu6611 ipq-wifi-jiorouter_ax6000-jidu6711 \
+           ipq-wifi-jiorouter_ax6000-jidu6911; do
+    sed -i -E "s/^CONFIG_PACKAGE_${p}=(y|m)/# CONFIG_PACKAGE_${p} is not set/" .config
+    grep -q "^# CONFIG_PACKAGE_${p} is not set" .config || echo "# CONFIG_PACKAGE_${p} is not set" >> .config
+  done
+fi
 echo "CONFIG_PACKAGE_wpad-openssl=m" >> .config
 echo "CONFIG_PACKAGE_hostapd-common=m" >> .config
 make defconfig 2>&1 | tail -1
 echo "--- hostapd-family config after trim (expect ONLY wpad-openssl + hostapd-common) ---"
-grep -E "^CONFIG_PACKAGE_(hostapd|wpa-supplicant|wpad)" .config || echo "(defconfig re-enabled neither — CHECK wpad-openssl dependency resolution)"
+grep -E "^CONFIG_PACKAGE_(hostapd|wpa-supplicant|wpad|wpa-cli|eapol-test)" .config || echo "(defconfig re-enabled neither — CHECK wpad-openssl dependency resolution)"
 if [ "${JIDU_STAGE:-0}" = 1 ]; then
-  echo "--- JIDU family config after defconfig (expect all six present) ---"
+  echo "--- JIDU family config after defconfig (expect all six present, no smallbuffers/hwsim/extra boards) ---"
   JIDU_CFG_MISS=""
   for p in $JIDU_KMODS ipq-wifi-jiorouter_ax6000-jidu6811; do
     grep -qE "^CONFIG_PACKAGE_$p=(y|m)" .config || JIDU_CFG_MISS="$JIDU_CFG_MISS $p"
   done
   [ -z "$JIDU_CFG_MISS" ] || { echo "ERROR: JIDU packages missing from config:$JIDU_CFG_MISS"; exit 1; }
-  grep -E "^CONFIG_PACKAGE_(kmod-mac80211|kmod-cfg80211|kmod-ath11k|ipq-wifi-jiorouter)" .config
+  grep -E "^CONFIG_PACKAGE_(kmod-mac80211|kmod-cfg80211|kmod-ath11k|kmod-ath10k-smallbuffers|ipq-wifi-jiorouter)" .config
+fi
+
+# Build mac80211 BEFORE hostapd on aarch64: hostapd declares
+# PKG_BUILD_DEPENDS:=mac80211, so building patched mac80211 once up front
+# ensures hostapd reuses its staging headers + stamps instead of building
+# mac80211 and then cleaning/rebuilding it a second time.
+if [ "${JIDU_STAGE:-0}" = 1 ]; then
+  echo "--- clean + build mac80211 (JIDU; runs before hostapd so it builds once) ---"
+  make package/feeds/base/mac80211/clean V=s 2>&1 | tail -2
+  make package/feeds/base/mac80211/compile V=sc -j"$(nproc)" 2>&1 | tee /tmp/c2.log | tail -3 \
+    || { echo "MAC80211 COMPILE FAILED — last 40 log lines:"; tail -40 /tmp/c2.log; exit 1; }
+  echo "--- mac80211 build timings ---"
+  grep "^time: " /tmp/c2.log || true
 fi
 
 make package/hostapd/clean V=s 2>&1 | tail -2
 make $BUILD_TARGETS V=sc -j"$(nproc)" 2>&1 | tee /tmp/c.log | tail -3 \
   || { echo "COMPILE FAILED — last 40 log lines:"; tail -40 /tmp/c.log; exit 1; }
+echo "--- hostapd build timings ---"
+grep "^time: " /tmp/c.log || true
 
 echo "--- patch application confirmation ---"
 APPLIED=$(grep -cE "Applying .*ft-defer-PTK-installation" /tmp/c.log || true)
@@ -655,25 +708,15 @@ for f in $(find bin -name "wpad-openssl-*-r$NEW_RELEASE_NUM.apk" -o -name "hosta
 done
 [ "$NOWPAD" -ge 1 ] && [ "$NOCOMMON" -ge 1 ] || { echo "ERROR: expected BOTH wpad-openssl AND hostapd-common r$NEW_RELEASE_NUM apks (collected wpad=$NOWPAD common=$NOCOMMON) — NOT pruning/keeping anything"; find bin -name "wpad-openssl*" -o -name "hostapd-common*" | tail -10; exit 1; }
 
-# ---- JIDU compile + strict collect (aarch64 stage) ----------------------------
-# mac80211 dir-level compile (variant subtargets do not exist — same lesson as
-# hostapd; the family was already staged as the hostapd hard dep above, so this
-# mostly finishes stamps). Quilt apply failures abort the build; the marker
-# greps then prove the patch CONTENT is in the actually-built backport source
-# (stale-stamp paranoia — quilt prepare stamps hash the patches, so a patch set
-# change forces a re-prepare).
+# ---- JIDU ipq-wifi compile + verify + strict collect (aarch64 stage) ----------
+# mac80211 was already cleaned + built once above (before hostapd/compile).
 if [ "${JIDU_STAGE:-0}" = 1 ]; then
-  echo "--- clean + build mac80211 + ipq-wifi (JIDU) ---"
-  # clean FIRST (same pattern as the hostapd flow): a previous run leaves the
-  # quilt-prepared backport tree patched+stamped in build_dir; re-running
-  # compile over it would quilt-fail on our re-copied patches. Wipe the stamps
-  # so the patch set re-applies from scratch every run.
-  make package/feeds/base/mac80211/clean V=s 2>&1 | tail -2
+  echo "--- clean + build ipq-wifi (JIDU) ---"
   make package/feeds/base/ipq-wifi/clean V=s 2>&1 | tail -2
-  make package/feeds/base/mac80211/compile V=sc -j"$(nproc)" 2>&1 | tee /tmp/c2.log | tail -3 \
-    || { echo "MAC80211 COMPILE FAILED — last 40 log lines:"; tail -40 /tmp/c2.log; exit 1; }
   make package/feeds/base/ipq-wifi/compile V=sc -j"$(nproc)" 2>&1 | tee /tmp/c3.log | tail -3 \
     || { echo "IPQ-WIFI COMPILE FAILED — last 40 log lines:"; tail -40 /tmp/c3.log; exit 1; }
+  echo "--- ipq-wifi build timings ---"
+  grep "^time: " /tmp/c3.log || true
 
   echo "--- patch-landing markers in the BUILT ath11k.ko ---"
   # kernel-package builds AUTOREMOVE the backport source tree post-build
