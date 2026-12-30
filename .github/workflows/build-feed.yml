@@ -134,7 +134,7 @@ jobs:
             mipsel_24kc)        T=ramips/mt7621 ;;
             aarch64_cortex-a53) T=qualcommbe/ipq95xx ;;
           esac
-          VCODE=$(curl -fsSL "https://downloads.openwrt.org/snapshots/targets/$T/profiles.json" \
+          VCODE=$(curl -fsSL --http1.1 --retry 5 --retry-delay 3 --retry-all-errors "https://downloads.openwrt.org/snapshots/targets/$T/profiles.json" \
             | python3 -c 'import json,sys; print(json.load(sys.stdin)["version_code"])') \
             || { echo "ERROR: could not fetch version_code for $T"; exit 1; }
           [ -n "$VCODE" ] || { echo "ERROR: empty version_code"; exit 1; }
