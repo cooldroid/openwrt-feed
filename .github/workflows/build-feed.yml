@@ -96,9 +96,11 @@ jobs:
     needs: select
     name: build (${{ matrix.arch }})
     runs-on: ubuntu-latest
-    # measured worst case: aarch64 cold 26 min (2026-12-29, docker era) —
-    # 75 = ~3x that; a hung build fails in 75 min instead of burning 150
-    timeout-minutes: 75
+    # measured worst case: aarch64 cold 26 min on a healthy network — but
+    # 2026-12-31 runner egress to downloads.*.openwrt.org degraded to
+    # ~100-250KB/s (459MB SDK ≈ 35-55 min): 100 min = cold download at
+    # degraded speed + compile + margin. Revisit when infra recovers.
+    timeout-minutes: 100
     concurrency:
       # per-ARCH serialization only: a 26-min in-flight aarch64 build must
       # not queue an urgent mipsel re-run behind it, and `all` dispatches
@@ -213,6 +215,17 @@ jobs:
           echo "signing keys re-seeded into the restored tree"
           echo "restored=true" >> "$GITHUB_OUTPUT"
 
+      - name: restore any partial SDK download (resume across runs)
+        if: ${{ inputs.fresh != true }}
+        uses: actions/cache/restore@v4
+        with:
+          path: sdkdl/
+          # exact-stamp only (no fallback): a partial for an older SDK build
+          # is dead weight. Populated by the failure-path save step below —
+          # degraded-egress runs bank their partial, the next dispatch
+          # resumes it (run 52903652491 lesson: 64MB/459MB gained then lost).
+          key: sdkdl-${{ matrix.arch }}-${{ steps.sdkkey.outputs.vcode }}
+
       - name: restore the ccache (hit-rate only, never artifact correctness)
         if: ${{ inputs.fresh != true }}
         uses: actions/cache/restore@v4
@@ -279,6 +292,29 @@ jobs:
           rm -f sdk/private-key.pem
           echo "stripped sdk/private-key.pem (re-seeded post-restore on every hit)"
 
+      - name: persist the partial SDK download (bank it for the next run)
+        # runs ONLY on failure of anything above (build died mid-download):
+        # the partial tarball/parts under sdkdl/ get cached so the next
+        # dispatch resumes instead of restarting — with ~100-250KB/s degraded
+        # egress this is the difference between eventually completing and
+        # losing every run's progress forever.
+        if: ${{ failure() }}
+        id: partial
+        run: |
+          if compgen -G "sdkdl/*/*.tar.zst*" >/dev/null; then
+            ls -la sdkdl/*/
+            echo "present=yes" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=no" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: save the partial SDK download
+        if: ${{ failure() && steps.partial.outputs.present == 'yes' }}
+        uses: actions/cache/save@v4
+        with:
+          path: sdkdl/
+          key: sdkdl-${{ matrix.arch }}-${{ steps.sdkkey.outputs.vcode }}
+
       - name: save the SDK tree for the next run
         # SKIPPED on a restored (valid hit) run: the key is frozen and
         # immutable, so the same key cannot re-save. The purge step above
@@ -289,6 +325,12 @@ jobs:
         with:
           path: sdk/
           key: ${{ steps.sdkkey.outputs.sdkkey }}
+
+      - name: drop the partial-download cache (the SDK fully landed)
+        if: ${{ success() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh cache delete "sdkdl-$ARCH-${{ steps.sdkkey.outputs.vcode }}" -R "$GITHUB_REPOSITORY" || echo "  (none to delete)"
 
       - name: save the ccache (new generation every run)
         # always saved, on a fresh unique key (run_number.run_attempt):

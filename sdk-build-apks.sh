@@ -165,8 +165,13 @@ pfetch() {
         local p="$out.part$i" have=0
         have=$(fsize "$p")
         [ "$have" -ge $(( e - s + 1 )) ] && exit 0
-        # append + recompute-from-actual-size = per-part resume
-        curl -fsS --http1.1 --connect-timeout 15 --speed-limit 51200 --speed-time 30 \
+        # no stall-abort here on purpose (2026-12-31 live lesson): with the
+        # observed ~100-250KB/s degraded egress, an 8-way split runs BELOW
+        # 50KB/s per stream and the 30s stall-kill truncated EVERY pass
+        # (run 52903652491: 64MB/459MB in 4 passes of ~30s windows). h2
+        # ALPN (no forced http1.1): Fastly multiplexes it better.
+        # --max-time bounds a truly hung part so the pass always terminates.
+        curl -fsS --connect-timeout 15 --max-time 900 \
           -r $(( s + have ))-$e -o - "$url" >> "$p" 2>/dev/null
       ) &
     done
@@ -190,9 +195,27 @@ pfetch() {
       return 0
     fi
   done
+  # all passes exhausted: assemble the largest CONTIGUOUS prefix out of the
+  # parts (part bytes are positional — any prefix, including a partial part
+  # cut short, is the correct file prefix) and finish single-stream with the
+  # resuming fetch(). The partial file also survives this RUN's failure via
+  # the workflow's sdkdl cache — the next dispatch resumes from it.
+  local built=0 i
+  : > "$out"
+  for ((i = 0; i < parts; i++)); do
+    local p="$out.part$i"
+    local s=$(( i * chunk )) e=$(( (i + 1) * chunk - 1 )); [ "$e" -ge "$size" ] && e=$(( size - 1 ))
+    local want=$(( e - s + 1 )); [ "$s" -gt "$e" ] && want=0
+    local have; have=$(fsize "$p")
+    [ "$have" -gt "$want" ] && break   # over-length = corrupt part; prefix ends before it
+    cat "$p" >> "$out"
+    built=$(( built + have ))
+    [ "$have" -lt "$want" ] && break   # this part incomplete: prefix ends mid-part
+  done
   rm -f "$out".part*
-  echo "ERROR: parallel fetch of $url failed after $tries passes"
-  return 1
+  if [ "$built" -eq "$size" ]; then return 0; fi
+  echo "    (assembled contiguous prefix $built/$size — completing single-stream with resume)"
+  fetch "$url" "$out"
 }
 
 # ---- canonical signing private key (fail closed) -------------------------------
@@ -232,14 +255,17 @@ case "$ARCH" in
     exit 1
     ;;
 esac
-# SDK source = the CDN endpoint (user insight 2026-12-31): the plain host
-# downloads.openwrt.org is slow AND flaky for big transfers from runner/IP
-# clients (three failed runs: h2 protocol errors + mid-transfer drops + a
-# ~450MB tarball crawling at ~50KB/s); downloads.cdn.openwrt.org is what the
-# old docker SDK image's setup.sh always used — the fast path (stamps
-# verified identical to the plain host on both targets). Mirrors are NOT an
-# option: every one checked (pixeldeck/FAU/AARNet/TUNA/NJU 2026-12-30)
-# carries releases only — snapshots 404.
+# SDK source = the CDN endpoint (user instruction 2026-12-31). Honest note
+# after checking openwrt/docker's setup.sh: the docker image actually
+# downloads from the PLAIN host via wget (and parses the 'hash *filename'
+# sha256sums format with cut -d "*") — both hosts ride the same Fastly and
+# BOTH crawled at ~100-250KB/s from runner IPs 2026-12-30/31 after being
+# fast (105 s for the same 459MB) on 12-30 morning. So the durable fix is
+# not the URL but PERSISTENCE: resume across retries, merge-to-single-stream
+# fallback, and a partial download that survives RUNS (sdkdl/ cached under
+# its own key; a failed run banks its partial, the next dispatch resumes).
+# Mirrors are NOT an option: every one checked (pixeldeck/FAU/AARNet/TUNA/
+# NJU 2026-12-30) carries releases only — snapshots 404.
 DL_BASE=https://downloads.cdn.openwrt.org/snapshots/targets/$SDK_TARGET
 SDK_ROOT=$BUILD_DIR/sdk
 APKS_DIR=$BUILD_DIR/apks/$ARCH
@@ -380,7 +406,14 @@ if [ "$VOL_ACTION" != "keep" ]; then
   mkdir -p "$SDK_ROOT"
   BL=$(mktemp "${TMPDIR:-/tmp}/sdkbuildinfo.XXXXXX")
   IDX=$(mktemp "${TMPDIR:-/tmp}/sdkindex.XXXXXX")
-  SDK_TGZ=$(mktemp "${TMPDIR:-/tmp}/sdktar.XXXXXX")
+  # PERSISTED download dir (gitignored): the partially-downloaded tarball
+  # survives RUNS — the workflow caches sdkdl/ under sdkdl-<arch>-<stamp>
+  # and saves it even on FAILURE, so a failed dispatch banks its partial and
+  # the next one resumes. The only thing that beats a temporarily degraded
+  # egress path is resume across runs. (Restored automatically by the
+  # workflow before this step; on a cold start the dir is simply empty.)
+  mkdir -p "$BUILD_DIR/sdkdl/$ARCH"
+  SDK_TGZ=$BUILD_DIR/sdkdl/$ARCH/$SDK_FILE
   fetch "$DL_BASE/version.buildinfo" "$BL" \
     || { echo "ERROR: could not fetch $DL_BASE/version.buildinfo"; exit 1; }
   SDK_STAMP=$(tr -d "[:space:]" < "$BL")

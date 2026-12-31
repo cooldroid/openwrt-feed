@@ -8,5 +8,6 @@ apks/
 stage/
 dist/
 sdk/
+sdkdl/
 .ccache/
 *.log
