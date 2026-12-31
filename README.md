@@ -68,10 +68,13 @@ What is cached, and why it is two separate caches with two opposite policies:
    stamp is the SDK-staleness class (2026-12-11 lesson — old mac80211
    headers vs live-main hostapd quilt patches). A miss (or purge) is the
    normal cold bootstrap: fetch `version.buildinfo` + the ~300KB directory
-   index (SDK filename) + the SDK tarball — all small/medium resume-fetches,
-   no more ~28MB `sha256sums` (which flaked from runner IPs twice;
-   integrity is covered by TLS + resume-completion + zstd frame checksum +
-   tar structure).
+   index (SDK filename) + the SDK tarball — all from
+   **`downloads.cdn.openwrt.org`** (the CDN endpoint the old docker SDK
+   image used; the plain `downloads.openwrt.org` host is slow/flaky for big
+   transfers from runner IPs), via small/medium resume-fetches plus an
+   optional parallel-range mode for the tarball. No ~28MB `sha256sums`
+   (which flaked from runner IPs twice); integrity is covered by TLS +
+   resume-completion + zstd frame checksum + tar structure.
 2. **ccache** (`.ccache/`, `CCACHE_MAXSIZE` 2 GB), under per-run keys
    `ccache-<arch>-<BUILD STAMP>-<run_number>.<run_attempt>` **with prefix
    restore-key fallback** (`ccache-<arch>-<stamp>-` then `ccache-<arch>-`).

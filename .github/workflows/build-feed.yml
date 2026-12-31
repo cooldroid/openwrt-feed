@@ -11,7 +11,8 @@ name: build-feed
 # (NEVER commit it; this repo is public; it is also NEVER cached).
 #
 # DOCKER-FREE (2026-12-30, user decision): builds run the way a Linux box
-# would — the snapshot SDK tarball is fetched from downloads.openwrt.org,
+# would — the snapshot SDK tarball is fetched from the OpenWrt CDN
+# (downloads.cdn.openwrt.org),
 # sha256-verified and unpacked into ./sdk/, and everything (feeds, hostapd
 # compile, mkndx signing) runs as plain bash on the runner. No docker images,
 # no volumes, no uid traps.
@@ -141,11 +142,11 @@ jobs:
           # by the same buildbot run that publishes the SDK tarball — it
           # moves exactly when the SDK actually changes (better than
           # profiles.json version_code, which moves on every main commit
-          # even when this target hasn't rebuilt, and far smaller than the
-          # flaky ~28MB sha256sums).
+          # even when this target hasn't rebuilt). CDN endpoint — the plain
+          # downloads.openwrt.org host is slow/flaky for big transfers.
           curl -fsSL --http1.1 --connect-timeout 15 --speed-limit 51200 --speed-time 30 \
             --retry 5 --retry-delay 3 --retry-all-errors \
-            "https://downloads.openwrt.org/snapshots/targets/$T/version.buildinfo" -o "$BL" \
+            "https://downloads.cdn.openwrt.org/snapshots/targets/$T/version.buildinfo" -o "$BL" \
             || { echo "ERROR: could not fetch version.buildinfo for $T"; exit 1; }
           VCODE=$(tr -d "[:space:]" < "$BL")
           rm -f "$BL"

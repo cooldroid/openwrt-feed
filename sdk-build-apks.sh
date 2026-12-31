@@ -21,8 +21,8 @@
 # DOCKER-FREE REWORK (2026-12-30, user decision): this script is now
 # DEDICATED to GitHub Actions Linux runners and builds the way a Linux box
 # would — no openwrt/sdk bootstrapper image, no docker volumes, no
-# containers. The SDK tarball is fetched directly from downloads.openwrt.org
-# (curl + sha256 verify + tar -I zstd) into ./sdk/ (<arch> at a time), and
+# containers. The SDK tarball is fetched directly from the OpenWrt CDN
+# (downloads.cdn.openwrt.org) into ./sdk/ (<arch> at a time), and
 # every build step runs as plain bash on the runner. The SDK ships its own
 # prebuilt host tools + cross toolchain (staging_dir/), so a stock
 # ubuntu-latest runner plus ccache is the whole requirement. This retires
@@ -109,6 +109,11 @@ NEW_RELEASE=${NEW_RELEASE:-auto}               # 'auto' or manual rN (digits, 'r
 # --speed-limit/--speed-time abort a stalled transfer within ~30s so the
 # next attempt comes fast; bounded attempts; every bootstrapped artifact is
 # still sha256-verified after landing, so partial data can never pass.
+fsize() {
+  # portable file size (GNU stat -c %s doesn't exist on BSD/macOS; wc is universal)
+  if [ -f "$1" ]; then wc -c < "$1" 2>/dev/null | tr -d "[:space:]"; else echo 0; fi
+}
+
 fetch() {
   local url=$1 out=$2 tries=${3:-12} n=1
   while [ "$n" -le "$tries" ]; do
@@ -117,11 +122,76 @@ fetch() {
       [ "$n" -gt 1 ] && echo "    (fetched $url after $n attempts)"
       return 0
     fi
-    echo "  (fetch attempt $n/$tries failed on $url — resuming from byte $( [ -f "$out" ] && stat -c %s "$out" 2>/dev/null || echo 0 ))"
+    echo "  (fetch attempt $n/$tries failed on $url — resuming from byte $(fsize "$out"))"
     n=$((n + 1))
     sleep 3
   done
   echo "ERROR: could not fetch $url after $tries attempts"
+  return 1
+}
+
+# Parallel-range fetch for the one BIG artifact (the ~460MB SDK tarball,
+# 2026-12-30: primary downloads.openwrt.org is slow PER-CONNECTION from
+# runner IPs — user-observed crawl on run 52805852857). Mirrors don't help:
+# the entire snapshots tree is releases-only on every mirror checked
+# (pixeldeck/FAU/AARNet/TUNA/NJU 2026-12-30 — all 404
+# snapshots/targets/...; the tree churns too fast for mirroring). Instead:
+# split into N HTTP Range chunks fetched CONCURRENTLY, each part resumable
+# by exact range arithmetic; assemble only when every part is byte-exact.
+# Server range support is verified up front (HTTP 206 preflight; the
+# resume-fetch already proved this server honors ranges); no 206 = plain
+# single-stream fetch(). Integrity is unchanged (TLS + exact-size assembly
+# + zstd frame checksum + tar EOF).
+pfetch() {
+  local url=$1 out=$2 parts=${3:-8} tries=${4:-4}
+  local size code
+  code=$(curl -s -o /dev/null -w '%{http_code}' --http1.1 --connect-timeout 15 -r 0-0 "$url" 2>/dev/null || echo 000)
+  if [ "$code" != "206" ]; then
+    echo "  (no range support on $url (HTTP $code) — single-stream)"
+    fetch "$url" "$out"
+    return
+  fi
+  size=$(curl -fsSI --http1.1 --connect-timeout 15 "$url" | tr -d "\r" | awk 'tolower($1)=="content-length:"{print $2}')
+  [ -n "$size" ] || { echo "  (no content-length on $url — single-stream)"; fetch "$url" "$out"; return; }
+  echo "    parallel download: $size bytes in $parts range chunks"
+  local chunk=$(( (size + parts - 1) / parts ))
+  local t i
+  for t in $(seq 1 "$tries"); do
+    for ((i = 0; i < parts; i++)); do
+      (
+        local s=$(( i * chunk )) e=$(( (i + 1) * chunk - 1 ))
+        [ "$e" -ge "$size" ] && e=$(( size - 1 ))
+        [ "$s" -gt "$e" ] && exit 0
+        local p="$out.part$i" have=0
+        have=$(fsize "$p")
+        [ "$have" -ge $(( e - s + 1 )) ] && exit 0
+        # append + recompute-from-actual-size = per-part resume
+        curl -fsS --http1.1 --connect-timeout 15 --speed-limit 51200 --speed-time 30 \
+          -r $(( s + have ))-$e -o - "$url" >> "$p" 2>/dev/null
+      ) &
+    done
+    wait || true
+    local ok=1 done_bytes=0 p want have
+    for ((i = 0; i < parts; i++)); do
+      p="$out.part$i"
+      s=$(( i * chunk )); e=$(( (i + 1) * chunk - 1 )); [ "$e" -ge "$size" ] && e=$(( size - 1 ))
+      want=$(( e - s + 1 )); [ "$s" -gt "$e" ] && want=0
+      have=$(fsize "$p")
+      # over-length part = server ignored the range (whole-file body) — abort
+      [ "$have" -gt "$want" ] && { rm -f "$out".part*; fetch "$url" "$out"; return; }
+      [ "$have" -eq "$want" ] || ok=0
+      done_bytes=$(( done_bytes + have ))
+    done
+    echo "    (pass $t/$tries: $done_bytes/$size bytes, all parts exact: $([ "$ok" = 1 ] && echo yes || echo no))"
+    if [ "$ok" = 1 ]; then
+      : > "$out"
+      for ((i = 0; i < parts; i++)); do cat "$out.part$i" >> "$out"; done
+      rm -f "$out".part*
+      return 0
+    fi
+  done
+  rm -f "$out".part*
+  echo "ERROR: parallel fetch of $url failed after $tries passes"
   return 1
 }
 
@@ -162,7 +232,15 @@ case "$ARCH" in
     exit 1
     ;;
 esac
-DL_BASE=https://downloads.openwrt.org/snapshots/targets/$SDK_TARGET
+# SDK source = the CDN endpoint (user insight 2026-12-31): the plain host
+# downloads.openwrt.org is slow AND flaky for big transfers from runner/IP
+# clients (three failed runs: h2 protocol errors + mid-transfer drops + a
+# ~450MB tarball crawling at ~50KB/s); downloads.cdn.openwrt.org is what the
+# old docker SDK image's setup.sh always used — the fast path (stamps
+# verified identical to the plain host on both targets). Mirrors are NOT an
+# option: every one checked (pixeldeck/FAU/AARNet/TUNA/NJU 2026-12-30)
+# carries releases only — snapshots 404.
+DL_BASE=https://downloads.cdn.openwrt.org/snapshots/targets/$SDK_TARGET
 SDK_ROOT=$BUILD_DIR/sdk
 APKS_DIR=$BUILD_DIR/apks/$ARCH
 
@@ -250,7 +328,8 @@ python3 "$BUILD_DIR/scripts/feed-pairing-guard.py" "$MAIN_TGZ_HOST" \
 
 
 # ---- Step 0: SDK tree bootstrap (docker-free 2026-12-30; buildinfo-stamped) ----
-# The SDK comes straight from downloads.openwrt.org, three small fetches:
+# The SDK comes from downloads.cdn.openwrt.org (the fast CDN endpoint the
+# old docker SDK image's setup.sh always used), three small fetches:
 #   1. version.buildinfo (18 BYTES) — the per-target BUILD STAMP, written by
 #      the same buildbot run that publishes the SDK tarball, so it moves
 #      exactly when the SDK actually changes — unlike profiles.json
@@ -311,8 +390,29 @@ if [ "$VOL_ACTION" != "keep" ]; then
     || { echo "ERROR: could not fetch $DL_BASE directory index"; exit 1; }
   SDK_FILE=$(grep -oE 'openwrt-sdk-[^"<> ]*x86_64\.tar\.zst' "$IDX" | head -1)
   [ -n "$SDK_FILE" ] || { echo "ERROR: no SDK tarball in the $DL_BASE index"; rm -f "$BL" "$IDX"; exit 1; }
-  echo "downloading: $DL_BASE/$SDK_FILE"
-  fetch "$DL_BASE/$SDK_FILE" "$SDK_TGZ" \
+  # SDK tarball source: primary by default. DL_MIRROR (optional env) is used
+  # ONLY after proving the mirror carries THIS build (buildinfo equality) —
+  # mirrors lag, and a stale SDK would silently break snapshot pinning.
+  # 2026-12-30 survey: every mirror checked carries releases only (pixeldeck
+  # included — snapshots tree 404s), so default is empty.
+  TARBALL_SRC=$DL_BASE
+  if [ -n "${DL_MIRROR:-}" ]; then
+    MB=$(mktemp "${TMPDIR:-/tmp}/sdkmbi.XXXXXX")
+    if fetch "$DL_MIRROR/snapshots/targets/$SDK_TARGET/version.buildinfo" "$MB"; then
+      MBS=$(tr -d "[:space:]" < "$MB")
+      if [ "$MBS" = "$SDK_STAMP" ]; then
+        TARBALL_SRC=$DL_MIRROR/snapshots/targets/$SDK_TARGET
+        echo "mirror $DL_MIRROR carries this build — using it for the tarball"
+      else
+        echo "mirror $DL_MIRROR stale (buildinfo $MBS != $SDK_STAMP) — using primary"
+      fi
+    else
+      echo "mirror $DL_MIRROR unreachable — using primary"
+    fi
+    rm -f "$MB"
+  fi
+  echo "downloading: $TARBALL_SRC/$SDK_FILE"
+  pfetch "$TARBALL_SRC/$SDK_FILE" "$SDK_TGZ" \
     || { echo "ERROR: SDK tarball download failed"; rm -f "$BL" "$IDX" "$SDK_TGZ"; exit 1; }
   tar -I zstd -xf "$SDK_TGZ" -C "$SDK_ROOT" --strip-components=1 \
     || { echo "ERROR: SDK tarball unpack failed (fetch completed but the archive is corrupt — this is what the tar/zstd integrity layers catch)"; rm -f "$BL" "$IDX" "$SDK_TGZ"; exit 1; }
